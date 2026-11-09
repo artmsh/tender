@@ -4,8 +4,8 @@
 //! leaves the NFS status, when there is one, in tender_last_status.
 //!
 //! Return codes: 0 ok, -1 NFS error (see tender_last_status), -2 not found,
-//! -3 connection lost or timed out, -4 out of memory or bad argument,
-//! -5 session lost twice over.
+//! -3 connection lost, -4 out of memory or bad argument, -5 session lost
+//! twice over, -6 no reply within timeout_ms (the next call makes a new session).
 const std = @import("std");
 const tender = @import("root.zig");
 const Client = tender.Client;
@@ -50,7 +50,8 @@ pub const CEntry = extern struct {
 fn code(err: anyerror) c_int {
     return switch (err) {
         error.NotFound => -2,
-        error.ConnectionLost, error.Timeout, error.Fragmented, error.RpcRejected => -3,
+        error.ConnectionLost, error.Fragmented, error.RpcRejected => -3,
+        error.Timeout => -6,
         error.OutOfMemory, error.BadHandle => -4,
         error.SessionLost => -5,
         else => -1,

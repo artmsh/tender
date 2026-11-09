@@ -61,6 +61,7 @@
                                        -3 "connection lost"
                                        -4 "out of memory or bad argument"
                                        -5 "session lost"
+                                       -6 (str "no answer in " (:timeout conn) " ms")
                                        (c-status-name status)))
                     {:rc rc :nfs status}))))
 
@@ -81,7 +82,7 @@
          ptr (c-connect host p owner timeout (if keep-alive? 1 0) (if auth-sys? 1 0))]
      (when (ffi/null? ptr)
        (throw (java.io.IOException. (str url ": " (c-connect-error)))))
-     {:ptr ptr :url url :host (str host ":" p) :path path
+     {:ptr ptr :url url :host (str host ":" p) :path path :timeout timeout
       :slots (c-slots ptr) :max-response (c-max-response ptr) :lease (c-lease ptr)})))
 
 (defn close! [conn] (c-close (:ptr conn)))

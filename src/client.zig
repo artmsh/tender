@@ -206,6 +206,10 @@ pub const Client = struct {
     opts: Options,
     addr: Io.net.IpAddress,
     host: []u8,
+    /// Our copy of opts.owner: a caller may free theirs after connect (babashka.ffi does).
+    owner: []u8 = &.{},
+    /// Whether `stream` holds an open socket, so a connection is never closed twice.
+    stream_open: bool = false,
     stream: Io.net.Stream = undefined,
     reader: Io.net.Stream.Reader = undefined,
     writer: Io.net.Stream.Writer = undefined,
@@ -242,9 +246,12 @@ pub const Client = struct {
             .opts = opts,
             .addr = try Io.net.IpAddress.resolve(io, host, port),
             .host = try gpa.dupe(u8, host),
+            .owner = try gpa.dupe(u8, opts.owner),
             .xid = @truncate(@as(u64, @bitCast(Io.Clock.Timestamp.now(io, .real).raw.toMilliseconds())) *% 2654435761),
         };
         errdefer gpa.free(c.host);
+        errdefer gpa.free(c.owner);
+        c.opts.owner = c.owner;
         c.seqids = try gpa.alloc(u32, opts.slots);
         errdefer gpa.free(c.seqids);
         try c.open();
@@ -259,7 +266,11 @@ pub const Client = struct {
         const io = c.io;
         const gpa = c.gpa;
         c.stream = try c.addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
-        errdefer c.stream.close(io);
+        c.stream_open = true;
+        errdefer {
+            c.stream.close(io);
+            c.stream_open = false;
+        }
         c.reader = c.stream.reader(io, &c.rbuf);
         c.writer = c.stream.writer(io, &c.wbuf);
         @memset(c.seqids, 0);
@@ -354,7 +365,8 @@ pub const Client = struct {
     /// The server no longer knows the session, or the connection is gone: make a new one. Handles stay valid; they name files, not sessions.
     fn reopen(c: *Client) !void {
         c.log("session lost, making a new one", .{});
-        c.stream.close(c.io);
+        if (c.stream_open) c.stream.close(c.io);
+        c.stream_open = false;
         c.dead = true;
         try c.open();
     }
@@ -364,12 +376,14 @@ pub const Client = struct {
         c.stop.store(true, .release);
         c.mutex.lockUncancelable(c.io);
         if (!c.dead) c.goodbye();
-        c.stream.close(c.io);
+        if (c.stream_open) c.stream.close(c.io);
+        c.stream_open = false;
         c.dead = true;
         c.mutex.unlock(c.io);
         if (c.keep_alive) |t| t.join();
         c.gpa.free(c.seqids);
         c.gpa.free(c.host);
+        c.gpa.free(c.owner);
         c.gpa.destroy(c);
     }
 
@@ -529,17 +543,26 @@ pub const Client = struct {
         }
     };
 
+    /// A read that failed: the socket's receive timeout is error.Timeout, which no call retries, because the server is there and not answering and a second wait would only double the first; anything else is the connection gone, which is retried once on a new session. Either way this connection is finished.
+    fn readFailed(c: *Client, e: anyerror) anyerror {
+        c.dead = true;
+        return switch (e) {
+            error.WouldBlock, error.Timeout, error.TimedOut => error.Timeout,
+            else => error.ConnectionLost,
+        };
+    }
+
     /// One record off the connection, its RPC header checked. With several in flight they come back in the server's order; `xid` says whose.
     pub fn receive(c: *Client, gpa: std.mem.Allocator) !Reply {
         const rd = &c.reader.interface;
         var mark_bytes: [4]u8 = undefined;
-        rd.readSliceAll(&mark_bytes) catch return error.ConnectionLost;
+        rd.readSliceAll(&mark_bytes) catch |e| return c.readFailed(e);
         const mark = std.mem.readInt(u32, &mark_bytes, .big);
         if (mark & 0x80000000 == 0) return error.Fragmented;
         const len = mark & 0x7fffffff;
         const buf = try gpa.alloc(u8, len);
         errdefer gpa.free(buf);
-        rd.readSliceAll(buf) catch return error.ConnectionLost;
+        rd.readSliceAll(buf) catch |e| return c.readFailed(e);
         var rep: Reply = .{ .buf = buf, .r = .{ .data = buf }, .xid = 0, .status = 0, .count = 0 };
         rep.xid = try rep.r.word();
         if (try rep.r.word() != 1) return error.RpcRejected; // REPLY
@@ -618,6 +641,7 @@ pub const Client = struct {
         defer c.mutex.unlock(c.io);
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
+            if (c.dead) try c.reopen(); // the last call timed out or lost the connection
             return c.lookupOnce(base, path) catch |err| switch (err) {
                 error.SessionLost, error.ConnectionLost => if (attempt == 0) {
                     try c.reopen();
@@ -661,6 +685,7 @@ pub const Client = struct {
         defer c.mutex.unlock(c.io);
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
+            if (c.dead) try c.reopen(); // the last call timed out or lost the connection
             return c.getattrOnce(fh, which orelse all_attrs) catch |err| switch (err) {
                 error.SessionLost, error.ConnectionLost => if (attempt == 0) {
                     try c.reopen();
@@ -901,6 +926,7 @@ pub const Client = struct {
         defer c.mutex.unlock(c.io);
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
+            if (c.dead) try c.reopen(); // the last call timed out or lost the connection
             return c.readRangeOnce(gpa, fh, offset, len, eof) catch |err| switch (err) {
                 error.SessionLost, error.ConnectionLost => if (attempt == 0) {
                     try c.reopen();
@@ -937,6 +963,7 @@ pub const Client = struct {
         defer xids.deinit(gpa);
         var attempt: u32 = 0;
         retry: while (true) : (attempt += 1) {
+            if (c.dead) try c.reopen();
             try job.reset();
             xids.clearRetainingCapacity();
             var next: usize = 0;
@@ -957,7 +984,7 @@ pub const Client = struct {
                 }
                 while (in_flight > 0) : (in_flight -= 1) {
                     var rep = c.receive(gpa) catch |err| {
-                        if (attempt > 0 or err == error.OutOfMemory) return err;
+                        if (attempt > 0 or err == error.OutOfMemory or err == error.Timeout) return err;
                         try c.reopen();
                         continue :retry;
                     };

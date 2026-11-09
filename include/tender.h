@@ -3,9 +3,10 @@
  * Every function that can fail returns 0 on success or a negative code:
  *   -1 NFS error, the status is in tender_last_status()
  *   -2 not found (NFS4ERR_NOENT)
- *   -3 connection lost, or no reply within the timeout
+ *   -3 connection lost (the next call makes a new session)
  *   -4 out of memory, or a bad argument
  *   -5 the session was lost and could not be made again
+ *   -6 no reply within timeout_ms; the connection is given up and the next call makes a new session
  * A client is used from one thread at a time per call; calls serialize on its mutex.
  */
 #ifndef TENDER_H

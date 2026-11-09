@@ -69,7 +69,10 @@ Errors: `NotFound`, `AccessDenied`, `NotDirectory`, `StaleHandle` for the
 statuses a reader meets; `NfsError` for the rest, with the number in
 `client.last_status` and its name from `statusName`. A lost session is made
 again once and the call rerun; if that fails too the error is `SessionLost`.
-`ConnectionLost` covers a dropped socket and the timeout.
+`ConnectionLost` is a dropped socket, retried once on a new session; `Timeout`
+is a reply that did not come in `timeout_ms`, which is not retried, because
+the server is there and not answering and a second wait would only double the
+first. After either, the next call makes a new session by itself.
 
 `examples/glance-adapter.zig` is glance Part 6 on tender: the sixty lines that
 replaced its five hundred, built and run against barge. cine can start from

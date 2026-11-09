@@ -3,7 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // ReleaseSafe unless -Doptimize says otherwise: a Debug build aborts on the socket timeout, which the threaded Io treats as a bug (EAGAIN).
-    const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Prioritize performance, safety, or binary size (default ReleaseSafe)") orelse .ReleaseSafe;
+    const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Prioritize performance, safety, or binary size (default safe)") orelse .safe;
 
     // The module Zig programs import: `const tender = @import("tender");`
     const mod = b.addModule("tender", .{

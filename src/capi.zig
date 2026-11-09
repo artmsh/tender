@@ -66,9 +66,20 @@ export fn tender_connect(host: [*:0]const u8, port: u16, owner: ?[*:0]const u8, 
         .timeout_ms = timeout_ms,
         .auth = if (auth_sys != 0) tender.Auth.current(&hostname_buf) else .none,
     };
-    const c = Client.connect(io(), gpa, std.mem.span(host), port, opts) catch return null;
+    const c = Client.connect(io(), gpa, std.mem.span(host), port, opts) catch |e| {
+        connect_error = @errorName(e);
+        return null;
+    };
     if (keep_alive != 0) c.startKeepAlive() catch {};
     return c;
+}
+
+var connect_error: [:0]const u8 = "";
+
+/// Why the last tender_connect in this process returned NULL: a Zig error name such as ConnectionRefused,
+/// ConnectionLost (no answer within timeout_ms) or UnknownHostName. "" when none has failed.
+export fn tender_connect_error() [*:0]const u8 {
+    return connect_error.ptr;
 }
 
 export fn tender_close(c: *Client) void {

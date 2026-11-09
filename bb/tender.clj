@@ -16,6 +16,7 @@
               (throw (ex-info "libtender not found: zig build in ~/projects/tender, or set TENDER_LIB" {}))))))
 
 (ffi/defcfn ^:private c-connect       {:library lib} "tender_connect"        [:string :uint16 :string :uint32 :int :int] :pointer)
+(ffi/defcfn ^:private c-connect-error {:library lib} "tender_connect_error"  [] :string)
 (ffi/defcfn ^:private c-close         {:library lib} "tender_close"          [:pointer] :void)
 (ffi/defcfn ^:private c-root          {:library lib} "tender_root"           [:pointer :pointer] :int)
 (ffi/defcfn ^:private c-lookup        {:library lib} "tender_lookup"         [:pointer :pointer :string :pointer] :int)
@@ -79,7 +80,7 @@
    (let [{:keys [host] p :port path :path} (parse url port)
          ptr (c-connect host p owner timeout (if keep-alive? 1 0) (if auth-sys? 1 0))]
      (when (ffi/null? ptr)
-       (throw (ex-info (str "cannot connect to " url) {})))
+       (throw (java.io.IOException. (str url ": " (c-connect-error)))))
      {:ptr ptr :url url :host (str host ":" p) :path path
       :slots (c-slots ptr) :max-response (c-max-response ptr) :lease (c-lease ptr)})))
 

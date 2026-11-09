@@ -39,6 +39,9 @@ typedef struct {
  * timeout_ms 0 waits forever. keep_alive != 0 starts a thread that renews the lease.
  * auth_sys != 0 sends AUTH_SYS with this process's uid and gid; 0 sends AUTH_NONE. */
 tender_client *tender_connect(const char *host, uint16_t port, const char *owner, uint32_t timeout_ms, int keep_alive, int auth_sys);
+/* Why the last tender_connect in this process returned NULL: an error name such as "ConnectionRefused",
+ * "ConnectionLost" (no answer within timeout_ms) or "UnknownHostName"; "" when none has failed. */
+const char *tender_connect_error(void);
 void tender_close(tender_client *c);
 
 int tender_root(tender_client *c, tender_fh *out);

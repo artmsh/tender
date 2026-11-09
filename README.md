@@ -69,7 +69,7 @@ Errors: `NotFound`, `AccessDenied`, `NotDirectory`, `StaleHandle` for the
 statuses a reader meets; `NfsError` for the rest, with the number in
 `client.last_status` and its name from `statusName`. A lost session is made
 again once and the call rerun; if that fails too the error is `SessionLost`.
-`ConnectionLost` is a dropped socket, retried once on a new session; `Timeout`
+Calls on one client take turns on its mutex; a batch call keeps every slot busy on its own, so there is nothing to gain by calling from several threads, and a caller that queued while another call's timeout ran out gets that timeout at once rather than waiting its own. `ConnectionLost` is a dropped socket, retried once on a new session; `Timeout`
 is a reply that did not come in `timeout_ms`, which is not retried, because
 the server is there and not answering and a second wait would only double the
 first. After either, the next call makes a new session by itself.

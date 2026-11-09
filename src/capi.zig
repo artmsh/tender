@@ -239,7 +239,7 @@ export fn tender_read_range(c: *Client, fh: *const CFh, offset: u64, len: u32, o
 }
 
 export fn tender_free(p: ?[*]u8, len: u64) void {
-    gpa.free((p orelse return)[0..len]);
+    gpa.free((p orelse return)[0..@intCast(len)]);
 }
 
 export fn tender_last_status(c: *Client) u32 {

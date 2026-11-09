@@ -213,7 +213,7 @@ pub const Client = struct {
     /// How many times this connection has died, and whether the last death was a reply that never came. A caller that
     /// queued on the mutex while a timeout was running out fails at once instead of waiting its own timeout: six
     /// requests against a server that stopped answering all fail together after one wait, not one after another.
-    deaths: std.atomic.Value(u64) = .init(0),
+    deaths: std.atomic.Value(u32) = .init(0), // u32: 32-bit ARM has no 64-bit atomics; only inequality matters, so wrapping is fine
     died_of_timeout: bool = false,
     stream: Io.net.Stream = undefined,
     reader: Io.net.Stream.Reader = undefined,
@@ -900,9 +900,9 @@ pub const Client = struct {
             _ = try rep.r.word(); // eof
             const data = try rep.r.bytes();
             const total = j.known[f].?;
-            if (j.bufs[f] == null) j.bufs[f] = try j.gpa.alloc(u8, total);
+            if (j.bufs[f] == null) j.bufs[f] = try j.gpa.alloc(u8, std.math.cast(usize, total) orelse return error.OutOfMemory);
             if (p.offset + data.len > total) return error.ShortReply;
-            @memcpy(j.bufs[f].?[p.offset..][0..data.len], data);
+            @memcpy(j.bufs[f].?[@intCast(p.offset)..][0..data.len], data);
         }
         fn failed(j: *ReadJob, i: usize, err: anyerror) void {
             j.errs[j.pieces.items[i].file] = err;

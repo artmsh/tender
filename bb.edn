@@ -1,0 +1,30 @@
+{:paths ["bb"]
+ :tasks {ls    {:doc      "List a directory: bb ls nfs://host:port/path"
+                :requires ([tender])
+                :task     (let [url (first *command-line-args*)
+                                c   (tender/connect url)]
+                            (try (let [dir (tender/lookup c nil (:path c))]
+                                   (doseq [{:keys [type size mtime name]} (sort-by :name (tender/list-dir c dir))]
+                                     (println (format "%-4s %12d %s %s" (name type) size (java.time.Instant/ofEpochMilli mtime) name))))
+                                 (finally (tender/close! c))))}
+         cat   {:doc      "Write a file to stdout: bb cat nfs://host:port/path/to/file"
+                :requires ([tender])
+                :task     (let [url (first *command-line-args*)
+                                c   (tender/connect url)]
+                            (try (if-let [b (tender/read-file c (:path c))]
+                                   (.write System/out ^bytes b)
+                                   (binding [*out* *err*] (println "no such file") (System/exit 2)))
+                                 (finally (tender/close! c))))}
+         walk  {:doc      "Count every file below a directory: bb walk nfs://host:port/path"
+                :requires ([tender])
+                :task     (let [url (first *command-line-args*)
+                                c   (tender/connect url)]
+                            (try (let [t0    (System/nanoTime)
+                                       files (tender/walk c (tender/lookup c nil (:path c)) "")
+                                       ms    (quot (- (System/nanoTime) t0) 1000000)]
+                                   (println (count files) "files," (format "%.1f MB," (/ (reduce + (map :size files)) 1e6))
+                                            (count (:unread (meta files))) "unread directories," ms "ms;"
+                                            (:slots c) "slots," (:max-response c) "byte replies"))
+                                 (finally (tender/close! c))))}
+         smoke {:doc  "Run the end-to-end smoke test against a local barge (see scripts/smoke.sh)"
+                :task (shell "scripts/smoke.sh")}}}

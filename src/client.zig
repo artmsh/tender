@@ -1,0 +1,1041 @@
+//! An NFSv4.1/4.2 client for programs that read: one TCP connection, one
+//! session, as many compounds in flight as the session has slots. It lists
+//! directories with READDIR and reads files with READ carrying the anonymous
+//! stateid, so it never OPENs, never locks and never writes. Grown from the
+//! clients written for glance (Zig) and vitrine (Babashka) against barge.
+const std = @import("std");
+const builtin = @import("builtin");
+const Io = std.Io;
+const xdr = @import("xdr.zig");
+
+pub const fh_size = 128; // NFS4_FHSIZE
+
+/// A filehandle: up to 128 opaque bytes that name a file or directory on the server.
+pub const Fh = struct {
+    bytes: [fh_size]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn slice(f: *const Fh) []const u8 {
+        return f.bytes[0..f.len];
+    }
+    pub fn from(b: []const u8) !Fh {
+        if (b.len > fh_size) return error.BadHandle;
+        var f: Fh = .{ .len = @intCast(b.len) };
+        @memcpy(f.bytes[0..b.len], b);
+        return f;
+    }
+    pub fn eql(a: *const Fh, b: *const Fh) bool {
+        return std.mem.eql(u8, a.slice(), b.slice());
+    }
+};
+
+/// The operations this client sends, by their RFC 8881 §16.2 numbers.
+pub const Op = enum(u32) {
+    access = 3,
+    getattr = 9,
+    getfh = 10,
+    lookup = 15,
+    putfh = 22,
+    putrootfh = 24,
+    read = 25,
+    readdir = 26,
+    exchange_id = 42,
+    create_session = 43,
+    destroy_session = 44,
+    sequence = 53,
+    destroy_clientid = 57,
+    reclaim_complete = 58,
+    _,
+};
+
+/// Attribute numbers, RFC 8881 §5.6 to §5.8.
+pub const Attr = struct {
+    pub const supported_attrs = 0;
+    pub const kind = 1;
+    pub const change = 3;
+    pub const size = 4;
+    pub const lease_time = 10;
+    pub const rdattr_error = 11;
+    pub const filehandle = 19;
+    pub const fileid = 20;
+    pub const mode = 33;
+    pub const numlinks = 35;
+    pub const time_access = 47;
+    pub const time_metadata = 52;
+    pub const time_modify = 53;
+};
+
+pub const Kind = enum(u32) {
+    unknown = 0,
+    reg = 1,
+    dir = 2,
+    blk = 3,
+    chr = 4,
+    lnk = 5,
+    sock = 6,
+    fifo = 7,
+    attrdir = 8,
+    named_attr = 9,
+    _,
+};
+
+/// The attributes this client knows how to decode. Absent ones stay at their zero value.
+pub const Attrs = struct {
+    kind: Kind = .unknown,
+    change: u64 = 0,
+    size: u64 = 0,
+    lease_time: u32 = 0,
+    rdattr_error: u32 = 0,
+    fh: Fh = .{},
+    fileid: u64 = 0,
+    mode: u32 = 0,
+    numlinks: u32 = 0,
+    atime_ms: i64 = 0,
+    ctime_ms: i64 = 0,
+    mtime_ms: i64 = 0,
+};
+
+/// One directory entry as READDIR described it.
+pub const Entry = struct {
+    name: []u8,
+    cookie: u64,
+    attrs: Attrs,
+
+    pub fn kind(e: *const Entry) Kind {
+        return e.attrs.kind;
+    }
+    pub fn size(e: *const Entry) u64 {
+        return e.attrs.size;
+    }
+};
+
+/// What a READ of one file came to.
+pub const ReadResult = struct {
+    bytes: ?[]u8 = null,
+    err: ?anyerror = null,
+};
+
+pub const Auth = union(enum) {
+    none,
+    sys: Sys,
+
+    pub const Sys = struct { uid: u32, gid: u32, machine: []const u8 };
+
+    /// AUTH_SYS with the calling process's uid, gid and host name. Needs libc.
+    pub fn current(machine_buf: *[std.posix.HOST_NAME_MAX]u8) Auth {
+        if (!builtin.link_libc) return .none;
+        const machine = std.posix.gethostname(machine_buf) catch "localhost";
+        return .{ .sys = .{ .uid = @intCast(std.c.getuid()), .gid = @intCast(std.c.getgid()), .machine = machine } };
+    }
+};
+
+pub const Options = struct {
+    /// The EXCHANGE_ID owner and the tag on every compound, which the server shows in its log.
+    owner: []const u8 = "tender",
+    auth: Auth = .none,
+    /// 1 for NFSv4.1, 2 for NFSv4.2. Nothing this client sends differs between them.
+    minor: u32 = 2,
+    /// Slots asked for; the server may grant fewer.
+    slots: u32 = 64,
+    /// Bytes per READ, and the reply size asked for: chunk plus 4 KiB of headers.
+    chunk: u32 = 1 << 20,
+    /// A reply that does not come within this many milliseconds fails the call and the connection; 0 waits forever.
+    timeout_ms: u32 = 10_000,
+    /// Send RECLAIM_COMPLETE after CREATE_SESSION. A client that never OPENs or LOCKs does not owe one (§18.51), and some servers write a record to disk when they get it.
+    reclaim_complete: bool = false,
+    /// Print one line per session event to stderr.
+    log: bool = false,
+};
+
+pub const Error = error{
+    ShortReply,
+    UnexpectedOp,
+    NfsError,
+    NotFound,
+    AccessDenied,
+    NotDirectory,
+    StaleHandle,
+    SessionLost,
+    RpcRejected,
+    Fragmented,
+    BadHandle,
+    UnknownAttribute,
+    ConnectionLost,
+    Timeout,
+} || std.mem.Allocator.Error;
+
+pub fn statusName(status: u32) []const u8 {
+    return switch (status) {
+        0 => "ok",
+        1 => "perm",
+        2 => "noent",
+        5 => "io",
+        13 => "access",
+        17 => "exist",
+        20 => "notdir",
+        21 => "isdir",
+        22 => "inval",
+        28 => "nospc",
+        30 => "rofs",
+        63 => "nametoolong",
+        70 => "stale",
+        10001 => "badhandle",
+        10003 => "bad_cookie",
+        10004 => "notsupp",
+        10005 => "toosmall",
+        10006 => "serverfault",
+        10008 => "badtype",
+        10011 => "expired",
+        10013 => "grace",
+        10021 => "minor_vers_mismatch",
+        10022 => "stale_clientid",
+        10025 => "bad_stateid",
+        10033 => "no_grace",
+        10036 => "req_too_big",
+        10037 => "rep_too_big",
+        10052 => "badsession",
+        10053 => "badslot",
+        10078 => "deadsession",
+        else => "nfs error",
+    };
+}
+
+pub const Client = struct {
+    io: Io,
+    gpa: std.mem.Allocator,
+    opts: Options,
+    addr: Io.net.IpAddress,
+    host: []u8,
+    stream: Io.net.Stream = undefined,
+    reader: Io.net.Stream.Reader = undefined,
+    writer: Io.net.Stream.Writer = undefined,
+    rbuf: [64 * 1024]u8 = undefined,
+    wbuf: [64 * 1024]u8 = undefined,
+    clientid: u64 = 0,
+    session: [16]u8 = undefined,
+    /// The next sequence number of each slot (§2.10.6.1); slot k carries one compound at a time.
+    seqids: []u32 = &.{},
+    slots: u32 = 1,
+    max_request: u32 = 0,
+    max_response: u32 = 0,
+    /// The server's lease_time attribute, in seconds; any SEQUENCE renews it.
+    lease: u32 = 90,
+    xid: u32,
+    mutex: Io.Mutex = .init,
+    /// The NFS status of the last operation that failed, for callers that want the number.
+    last_status: u32 = 0,
+    dead: bool = false,
+    keep_alive: ?std.Thread = null,
+    stop: std.atomic.Value(bool) = .init(false),
+
+    /// The anonymous stateid (§8.2.3): a READ that carries it holds no open and asks for none.
+    const anonymous: [16]u8 = @splat(0);
+    const header_room: u32 = 4096;
+
+    /// Connect and make a session: EXCHANGE_ID, CREATE_SESSION, and a GETATTR of the root for lease_time.
+    pub fn connect(io: Io, gpa: std.mem.Allocator, host: []const u8, port: u16, opts: Options) !*Client {
+        const c = try gpa.create(Client);
+        errdefer gpa.destroy(c);
+        c.* = .{
+            .io = io,
+            .gpa = gpa,
+            .opts = opts,
+            .addr = try Io.net.IpAddress.resolve(io, host, port),
+            .host = try gpa.dupe(u8, host),
+            .xid = @truncate(@as(u64, @bitCast(Io.Clock.Timestamp.now(io, .real).raw.toMilliseconds())) *% 2654435761),
+        };
+        errdefer gpa.free(c.host);
+        c.seqids = try gpa.alloc(u32, opts.slots);
+        errdefer gpa.free(c.seqids);
+        try c.open();
+        return c;
+    }
+
+    fn log(c: *Client, comptime fmt: []const u8, args: anytype) void {
+        if (c.opts.log) std.debug.print("tender: " ++ fmt ++ "\n", args);
+    }
+
+    fn open(c: *Client) !void {
+        const io = c.io;
+        const gpa = c.gpa;
+        c.stream = try c.addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+        errdefer c.stream.close(io);
+        c.reader = c.stream.reader(io, &c.rbuf);
+        c.writer = c.stream.writer(io, &c.wbuf);
+        @memset(c.seqids, 0);
+        c.dead = false;
+        if (c.opts.timeout_ms > 0) c.setTimeout(c.opts.timeout_ms);
+
+        // EXCHANGE_ID: who we are. A fresh verifier each run says this is a new instance, not a reboot of the last.
+        var req = try c.begin(null);
+        try req.op(.exchange_id);
+        try req.w.hyper(@bitCast(@as(i64, @truncate(Io.Clock.Timestamp.now(io, .real).raw.toNanoseconds()))));
+        try req.w.bytes(c.opts.owner);
+        try req.w.word(0); // flags
+        try req.w.word(0); // SP4_NONE
+        try req.w.word(0); // no implementation id
+        try c.send(&req);
+        var rep = try c.receive(gpa);
+        defer gpa.free(rep.buf);
+        try rep.next(c, .exchange_id);
+        c.clientid = try rep.r.hyper();
+        const sequence = try rep.r.word();
+
+        // CREATE_SESSION: the channel. What we ask for and what we get can differ; the reply says.
+        const channel = c.opts.chunk + header_room;
+        req = try c.begin(null);
+        try req.op(.create_session);
+        try req.w.hyper(c.clientid);
+        try req.w.word(sequence);
+        try req.w.word(0); // no back channel, so no delegations are offered
+        for (0..2) |_| { // fore and back channel: headerpad, maxrequest, maxresponse, maxresponse_cached, maxops, maxrequests, no rdma
+            try req.w.word(0);
+            try req.w.word(channel);
+            try req.w.word(channel);
+            try req.w.word(header_room);
+            try req.w.word(256);
+            try req.w.word(c.opts.slots);
+            try req.w.word(0);
+        }
+        try req.w.word(0x40000000); // callback program, unused
+        try req.w.word(1); // one callback security flavour
+        try req.w.word(0); // AUTH_NONE
+        try req.w.bytes("");
+        try c.send(&req);
+        var rep2 = try c.receive(gpa);
+        defer gpa.free(rep2.buf);
+        try rep2.next(c, .create_session);
+        @memcpy(&c.session, try rep2.r.fixed(16));
+        _ = try rep2.r.word(); // sequence
+        _ = try rep2.r.word(); // flags
+        _ = try rep2.r.word(); // fore channel: headerpad
+        c.max_request = try rep2.r.word();
+        c.max_response = try rep2.r.word();
+        _ = try rep2.r.word(); // maxresponse_cached
+        _ = try rep2.r.word(); // maxops
+        c.slots = @min(try rep2.r.word(), c.opts.slots);
+
+        if (c.opts.reclaim_complete) {
+            req = try c.begin(0);
+            try req.op(.reclaim_complete);
+            try req.w.word(0);
+            try c.send(&req);
+            var rep3 = try c.receive(gpa);
+            defer gpa.free(rep3.buf);
+            try rep3.next(c, .sequence);
+            try rep3.skipSequence();
+            try rep3.next(c, .reclaim_complete);
+        }
+
+        // The lease we have to keep, from the root's attributes.
+        req = try c.begin(0);
+        try req.op(.putrootfh);
+        try req.op(.getattr);
+        try writeBitmap(&req.w, &.{Attr.lease_time});
+        try c.send(&req);
+        var rep4 = try c.receive(gpa);
+        defer gpa.free(rep4.buf);
+        try rep4.next(c, .sequence);
+        try rep4.skipSequence();
+        try rep4.next(c, .putrootfh);
+        try rep4.next(c, .getattr);
+        const a = try readAttrs(&rep4.r);
+        if (a.lease_time > 0) c.lease = a.lease_time;
+        c.log("session with {s}:{d}, {d} slots, {d}-byte replies, {d} s lease", .{ c.host, c.addr.getPort(), c.slots, c.max_response, c.lease });
+    }
+
+    fn setTimeout(c: *Client, ms: u32) void {
+        const tv: std.posix.timeval = .{ .sec = @intCast(ms / 1000), .usec = @intCast((ms % 1000) * 1000) };
+        const fd = c.stream.socket.handle;
+        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+    }
+
+    /// The server no longer knows the session, or the connection is gone: make a new one. Handles stay valid; they name files, not sessions.
+    fn reopen(c: *Client) !void {
+        c.log("session lost, making a new one", .{});
+        c.stream.close(c.io);
+        c.dead = true;
+        try c.open();
+    }
+
+    /// DESTROY_SESSION, DESTROY_CLIENTID, close: leave no lease for the server to wait out. Frees the client.
+    pub fn close(c: *Client) void {
+        c.stop.store(true, .release);
+        c.mutex.lockUncancelable(c.io);
+        if (!c.dead) c.goodbye();
+        c.stream.close(c.io);
+        c.dead = true;
+        c.mutex.unlock(c.io);
+        if (c.keep_alive) |t| t.join();
+        c.gpa.free(c.seqids);
+        c.gpa.free(c.host);
+        c.gpa.destroy(c);
+    }
+
+    fn goodbye(c: *Client) void {
+        var req = c.begin(null) catch return;
+        req.op(.destroy_session) catch return;
+        req.w.fixed(&c.session) catch return;
+        c.send(&req) catch return;
+        var rep = c.receive(c.gpa) catch return;
+        c.gpa.free(rep.buf);
+        req = c.begin(null) catch return;
+        req.op(.destroy_clientid) catch return;
+        req.w.hyper(c.clientid) catch return;
+        c.send(&req) catch return;
+        rep = c.receive(c.gpa) catch return;
+        c.gpa.free(rep.buf);
+    }
+
+    /// A thread that sends one SEQUENCE every half lease, so an idle client stays one the server knows (§8.3). Stopped by close.
+    pub fn startKeepAlive(c: *Client) !void {
+        if (c.keep_alive != null) return;
+        c.keep_alive = try std.Thread.spawn(.{}, keepAlive, .{c});
+    }
+
+    fn keepAlive(c: *Client) void {
+        while (!c.stop.load(.acquire)) {
+            const half: u32 = @max(1, c.lease / 2);
+            var waited: u32 = 0;
+            while (waited < half and !c.stop.load(.acquire)) : (waited += 1) {
+                Io.sleep(c.io, .fromSeconds(1), .awake) catch return;
+            }
+            if (c.stop.load(.acquire)) return;
+            c.mutex.lockUncancelable(c.io);
+            defer c.mutex.unlock(c.io);
+            c.renew() catch |err| switch (err) {
+                error.OutOfMemory => return,
+                else => c.reopen() catch return,
+            };
+        }
+    }
+
+    fn renew(c: *Client) !void {
+        var req = try c.begin(0);
+        try c.send(&req);
+        var rep = try c.receive(c.gpa);
+        defer c.gpa.free(rep.buf);
+        try rep.next(c, .sequence);
+    }
+
+    // ----- one compound: build it, send it, read the reply -----
+
+    pub const Request = struct {
+        w: xdr.Writer,
+        xid: u32,
+        slot: ?u32,
+        count: u32 = 0,
+        count_at: usize,
+
+        pub fn op(req: *Request, code: Op) !void {
+            req.count += 1;
+            try req.w.word(@intFromEnum(code));
+        }
+        pub fn deinit(req: *Request) void {
+            req.w.deinit();
+        }
+    };
+
+    fn writeCredential(c: *Client, w: *xdr.Writer) !void {
+        switch (c.opts.auth) {
+            .none => {
+                try w.word(0);
+                try w.word(0);
+            },
+            .sys => |s| {
+                var body: xdr.Writer = .{ .gpa = c.gpa };
+                defer body.deinit();
+                try body.word(@truncate(@as(u64, @bitCast(@divTrunc(Io.Clock.Timestamp.now(c.io, .real).raw.toMilliseconds(), 1000)))));
+                try body.bytes(s.machine);
+                try body.word(s.uid);
+                try body.word(s.gid);
+                try body.word(0); // no supplementary gids
+                try w.word(1); // AUTH_SYS
+                try w.bytes(body.list.items);
+            },
+        }
+        try w.word(0); // verifier AUTH_NONE
+        try w.word(0);
+    }
+
+    /// The RPC call header and the COMPOUND header. With a slot, the first operation is SEQUENCE on it; without (the session operations), there is none.
+    pub fn begin(c: *Client, slot: ?u32) !Request {
+        c.xid +%= 1;
+        var req: Request = .{ .w = .{ .gpa = c.gpa }, .xid = c.xid, .slot = slot, .count_at = 0 };
+        errdefer req.deinit();
+        const w = &req.w;
+        try w.word(0); // record mark, patched in send
+        try w.word(req.xid);
+        try w.word(0); // CALL
+        try w.word(2); // RPC version
+        try w.word(100003); // NFS
+        try w.word(4); // version
+        try w.word(1); // COMPOUND
+        try c.writeCredential(w);
+        try w.bytes(c.opts.owner); // the compound's tag
+        try w.word(c.opts.minor);
+        req.count_at = w.list.items.len;
+        try w.word(0); // operation count, patched in send
+        if (slot) |s| {
+            try req.op(.sequence);
+            try w.fixed(&c.session);
+            try w.word(c.seqids[s] + 1);
+            try w.word(s);
+            try w.word(c.slots - 1);
+            try w.word(0); // cachethis
+        }
+        return req;
+    }
+
+    /// Patch the two counts and write the record: one fragment with the last-fragment bit (RFC 5531 §11).
+    pub fn send(c: *Client, req: *Request) !void {
+        defer req.deinit();
+        req.w.patch(req.count_at, req.count);
+        req.w.patch(0, 0x80000000 | @as(u32, @intCast(req.w.list.items.len - 4)));
+        c.writer.interface.writeAll(req.w.list.items) catch return error.ConnectionLost;
+        c.writer.interface.flush() catch return error.ConnectionLost;
+        if (req.slot) |s| c.seqids[s] += 1;
+    }
+
+    pub const Reply = struct {
+        buf: []u8,
+        r: xdr.Reader,
+        xid: u32,
+        status: u32,
+        count: u32,
+
+        /// The next result must be `expected` and must have succeeded.
+        pub fn next(rep: *Reply, c: *Client, expected: Op) Error!void {
+            const code = try rep.r.word();
+            const st = try rep.r.word();
+            if (code != @intFromEnum(expected)) return error.UnexpectedOp;
+            if (st != 0) {
+                c.last_status = st;
+                return switch (st) {
+                    2 => error.NotFound,
+                    13 => error.AccessDenied,
+                    20 => error.NotDirectory,
+                    70, 10001 => error.StaleHandle,
+                    // BADSESSION, BADSLOT, DEADSESSION, EXPIRED, STALE_CLIENTID: the caller makes a new session and asks again.
+                    10052, 10053, 10078, 10011, 10022 => error.SessionLost,
+                    else => error.NfsError,
+                };
+            }
+        }
+        pub fn skipSequence(rep: *Reply) !void {
+            _ = try rep.r.fixed(16); // session
+            _ = try rep.r.fixed(20); // sequenceid, slotid, highest, target highest, status flags
+        }
+    };
+
+    /// One record off the connection, its RPC header checked. With several in flight they come back in the server's order; `xid` says whose.
+    pub fn receive(c: *Client, gpa: std.mem.Allocator) !Reply {
+        const rd = &c.reader.interface;
+        var mark_bytes: [4]u8 = undefined;
+        rd.readSliceAll(&mark_bytes) catch return error.ConnectionLost;
+        const mark = std.mem.readInt(u32, &mark_bytes, .big);
+        if (mark & 0x80000000 == 0) return error.Fragmented;
+        const len = mark & 0x7fffffff;
+        const buf = try gpa.alloc(u8, len);
+        errdefer gpa.free(buf);
+        rd.readSliceAll(buf) catch return error.ConnectionLost;
+        var rep: Reply = .{ .buf = buf, .r = .{ .data = buf }, .xid = 0, .status = 0, .count = 0 };
+        rep.xid = try rep.r.word();
+        if (try rep.r.word() != 1) return error.RpcRejected; // REPLY
+        if (try rep.r.word() != 0) return error.RpcRejected; // MSG_ACCEPTED
+        _ = try rep.r.word(); // verifier flavour
+        _ = try rep.r.bytes(); // verifier body
+        if (try rep.r.word() != 0) return error.RpcRejected; // SUCCESS
+        rep.status = try rep.r.word();
+        _ = try rep.r.bytes(); // tag
+        rep.count = try rep.r.word();
+        return rep;
+    }
+
+    // ----- attributes -----
+
+    fn writeBitmap(w: *xdr.Writer, bits: []const u32) !void {
+        var words: [2]u32 = .{ 0, 0 };
+        for (bits) |b| words[b / 32] |= @as(u32, 1) << @intCast(b % 32);
+        const n: u32 = if (words[1] != 0) 2 else 1;
+        try w.word(n);
+        for (words[0..n]) |wd| try w.word(wd);
+    }
+
+    /// A fattr4: the bitmap says which attributes follow, in number order.
+    pub fn readAttrs(r: *xdr.Reader) !Attrs {
+        const n = try r.word();
+        var words: [4]u32 = .{ 0, 0, 0, 0 };
+        for (0..n) |k| {
+            const wd = try r.word();
+            if (k < 4) words[k] = wd;
+        }
+        var a: Attrs = .{};
+        var vals: xdr.Reader = .{ .data = try r.bytes() };
+        var i: u32 = 0;
+        while (i < @as(u32, @min(n, 4)) * 32) : (i += 1) {
+            if (words[i / 32] & (@as(u32, 1) << @intCast(i % 32)) == 0) continue;
+            switch (i) {
+                Attr.supported_attrs => {
+                    const m = try vals.word();
+                    _ = try vals.fixed(m * 4);
+                },
+                Attr.kind => a.kind = @enumFromInt(try vals.word()),
+                Attr.change => a.change = try vals.hyper(),
+                Attr.size => a.size = try vals.hyper(),
+                Attr.lease_time => a.lease_time = try vals.word(),
+                Attr.rdattr_error => a.rdattr_error = try vals.word(),
+                Attr.filehandle => a.fh = try Fh.from(try vals.bytes()),
+                Attr.fileid => a.fileid = try vals.hyper(),
+                Attr.mode => a.mode = try vals.word(),
+                Attr.numlinks => a.numlinks = try vals.word(),
+                Attr.time_access => a.atime_ms = try readTime(&vals),
+                Attr.time_metadata => a.ctime_ms = try readTime(&vals),
+                Attr.time_modify => a.mtime_ms = try readTime(&vals),
+                else => return error.UnknownAttribute,
+            }
+        }
+        return a;
+    }
+
+    fn readTime(r: *xdr.Reader) !i64 {
+        const seconds: i64 = @bitCast(try r.hyper());
+        const nanos: i64 = try r.word();
+        return seconds * 1000 + @divTrunc(nanos, 1_000_000);
+    }
+
+    // ----- what a reading program asks -----
+
+    /// The export's root handle.
+    pub fn root(c: *Client) !Fh {
+        return c.lookup(null, "");
+    }
+
+    /// PUTROOTFH or PUTFH base, a LOOKUP per path component, GETFH, in one compound.
+    pub fn lookup(c: *Client, base: ?Fh, path: []const u8) !Fh {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        var attempt: u32 = 0;
+        while (true) : (attempt += 1) {
+            return c.lookupOnce(base, path) catch |err| switch (err) {
+                error.SessionLost, error.ConnectionLost => if (attempt == 0) {
+                    try c.reopen();
+                    continue;
+                } else err,
+                else => err,
+            };
+        }
+    }
+
+    fn lookupOnce(c: *Client, base: ?Fh, path: []const u8) !Fh {
+        var req = try c.begin(0);
+        if (base) |b| {
+            try req.op(.putfh);
+            try req.w.bytes(b.slice());
+        } else try req.op(.putrootfh);
+        var parts: u32 = 0;
+        var it = std.mem.splitScalar(u8, path, '/');
+        while (it.next()) |part| if (part.len > 0) {
+            try req.op(.lookup);
+            try req.w.bytes(part);
+            parts += 1;
+        };
+        try req.op(.getfh);
+        try c.send(&req);
+        var rep = try c.receive(c.gpa);
+        defer c.gpa.free(rep.buf);
+        try rep.next(c, .sequence);
+        try rep.skipSequence();
+        try rep.next(c, if (base != null) .putfh else .putrootfh);
+        for (0..parts) |_| try rep.next(c, .lookup);
+        try rep.next(c, .getfh);
+        return Fh.from(try rep.r.bytes());
+    }
+
+    pub const all_attrs: []const u32 = &.{ Attr.kind, Attr.change, Attr.size, Attr.fileid, Attr.mode, Attr.numlinks, Attr.time_access, Attr.time_metadata, Attr.time_modify };
+
+    /// GETATTR of fh for the given attribute numbers (all_attrs by default).
+    pub fn getattr(c: *Client, fh: Fh, which: ?[]const u32) !Attrs {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        var attempt: u32 = 0;
+        while (true) : (attempt += 1) {
+            return c.getattrOnce(fh, which orelse all_attrs) catch |err| switch (err) {
+                error.SessionLost, error.ConnectionLost => if (attempt == 0) {
+                    try c.reopen();
+                    continue;
+                } else err,
+                else => err,
+            };
+        }
+    }
+
+    fn getattrOnce(c: *Client, fh: Fh, which: []const u32) !Attrs {
+        var req = try c.begin(0);
+        try req.op(.putfh);
+        try req.w.bytes(fh.slice());
+        try req.op(.getattr);
+        try writeBitmap(&req.w, which);
+        try c.send(&req);
+        var rep = try c.receive(c.gpa);
+        defer c.gpa.free(rep.buf);
+        try rep.next(c, .sequence);
+        try rep.skipSequence();
+        try rep.next(c, .putfh);
+        try rep.next(c, .getattr);
+        return readAttrs(&rep.r);
+    }
+
+    pub const dir_attrs: []const u32 = &.{ Attr.kind, Attr.size, Attr.rdattr_error, Attr.filehandle, Attr.fileid, Attr.time_modify };
+
+    /// Every entry of one directory. As many READDIRs as it takes, each asking for a reply as large as the session allows.
+    pub fn listDir(c: *Client, gpa: std.mem.Allocator, dir: Fh) ![]Entry {
+        var out: [1][]Entry = undefined;
+        try c.listMany(gpa, &.{dir}, &out);
+        return out[0];
+    }
+
+    pub fn freeEntries(gpa: std.mem.Allocator, entries: []Entry) void {
+        for (entries) |e| gpa.free(e.name);
+        gpa.free(entries);
+    }
+
+    const ListJob = struct {
+        c: *Client,
+        gpa: std.mem.Allocator,
+        dirs: []const Fh,
+        lists: []std.ArrayList(Entry),
+        errs: []?anyerror,
+        pieces: std.ArrayList(ListPiece) = .empty,
+        const ListPiece = struct { dir: usize, cookie: u64, verifier: [8]u8 };
+
+        fn reset(j: *ListJob) !void {
+            for (j.lists) |*l| {
+                for (l.items) |e| j.gpa.free(e.name);
+                l.clearRetainingCapacity();
+            }
+            @memset(j.errs, null);
+            j.pieces.clearRetainingCapacity();
+            for (j.dirs, 0..) |_, i| try j.pieces.append(j.gpa, .{ .dir = i, .cookie = 0, .verifier = @splat(0) });
+        }
+        fn count(j: *ListJob) usize {
+            return j.pieces.items.len;
+        }
+        fn build(j: *ListJob, i: usize, req: *Request) !void {
+            const p = j.pieces.items[i];
+            const maxcount = j.c.max_response - header_room;
+            try req.op(.putfh);
+            try req.w.bytes(j.dirs[p.dir].slice());
+            try req.op(.readdir);
+            try req.w.hyper(p.cookie);
+            try req.w.fixed(&p.verifier);
+            try req.w.word(maxcount);
+            try req.w.word(maxcount);
+            try writeBitmap(&req.w, dir_attrs);
+        }
+        fn take(j: *ListJob, i: usize, rep: *Reply) !void {
+            const p = j.pieces.items[i];
+            const c = j.c;
+            try rep.next(c, .sequence);
+            try rep.skipSequence();
+            try rep.next(c, .putfh);
+            try rep.next(c, .readdir);
+            var verifier: [8]u8 = undefined;
+            @memcpy(&verifier, try rep.r.fixed(8));
+            var last_cookie: u64 = p.cookie;
+            var any = false;
+            while (try rep.r.word() == 1) {
+                any = true;
+                last_cookie = try rep.r.hyper();
+                const name = try rep.r.bytes();
+                const attrs = try readAttrs(&rep.r);
+                try j.lists[p.dir].append(j.gpa, .{ .name = try j.gpa.dupe(u8, name), .cookie = last_cookie, .attrs = attrs });
+            }
+            const eof = (try rep.r.word()) == 1;
+            if (!eof and any) try j.pieces.append(j.gpa, .{ .dir = p.dir, .cookie = last_cookie, .verifier = verifier });
+        }
+        fn failed(j: *ListJob, i: usize, err: anyerror) void {
+            j.errs[j.pieces.items[i].dir] = err;
+        }
+    };
+
+    /// Lists several directories with every READDIR in flight at once, as many as there are slots. out[i] gets dirs[i]'s entries; a directory the server refused gets an empty list and its error is returned after the rest.
+    pub fn listMany(c: *Client, gpa: std.mem.Allocator, dirs: []const Fh, out: [][]Entry) !void {
+        std.debug.assert(dirs.len == out.len);
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        var job: ListJob = .{ .c = c, .gpa = gpa, .dirs = dirs, .lists = try gpa.alloc(std.ArrayList(Entry), dirs.len), .errs = try gpa.alloc(?anyerror, dirs.len) };
+        defer gpa.free(job.lists);
+        defer gpa.free(job.errs);
+        defer job.pieces.deinit(gpa);
+        @memset(job.lists, .empty);
+        errdefer for (job.lists) |*l| {
+            for (l.items) |e| gpa.free(e.name);
+            l.deinit(gpa);
+        };
+        try c.runBatch(gpa, ListJob, &job);
+        var first_err: ?anyerror = null;
+        for (job.lists, 0..) |*l, i| {
+            out[i] = try l.toOwnedSlice(gpa);
+            if (job.errs[i]) |e| first_err = first_err orelse e;
+        }
+        if (first_err) |e| return e;
+    }
+
+    const ReadJob = struct {
+        c: *Client,
+        gpa: std.mem.Allocator,
+        dir: Fh,
+        names: []const []const u8,
+        known: []?u64,
+        bufs: []?[]u8,
+        errs: []?anyerror,
+        pieces: std.ArrayList(ReadPiece) = .empty,
+        const ReadPiece = struct { file: usize, offset: u64 };
+
+        fn reset(j: *ReadJob) !void {
+            for (j.bufs) |*b| if (b.*) |x| {
+                j.gpa.free(x);
+                b.* = null;
+            };
+            @memset(j.errs, null);
+            j.pieces.clearRetainingCapacity();
+            for (j.names, 0..) |_, i| {
+                const total = j.known[i] orelse j.c.opts.chunk;
+                var off: u64 = 0;
+                while (off < total or (off == 0 and total == 0)) : (off += j.c.opts.chunk) {
+                    try j.pieces.append(j.gpa, .{ .file = i, .offset = off });
+                    if (total == 0) break;
+                }
+            }
+        }
+        fn count(j: *ReadJob) usize {
+            return j.pieces.items.len;
+        }
+        fn build(j: *ReadJob, i: usize, req: *Request) !void {
+            const p = j.pieces.items[i];
+            try req.op(.putfh);
+            try req.w.bytes(j.dir.slice());
+            try req.op(.lookup);
+            try req.w.bytes(j.names[p.file]);
+            if (j.known[p.file] == null) {
+                try req.op(.getattr);
+                try writeBitmap(&req.w, &.{Attr.size});
+            }
+            try req.op(.read);
+            try req.w.fixed(&anonymous);
+            try req.w.hyper(p.offset);
+            try req.w.word(j.c.opts.chunk);
+        }
+        fn take(j: *ReadJob, i: usize, rep: *Reply) !void {
+            const p = j.pieces.items[i];
+            const c = j.c;
+            const f = p.file;
+            try rep.next(c, .sequence);
+            try rep.skipSequence();
+            try rep.next(c, .putfh);
+            try rep.next(c, .lookup);
+            if (j.known[f] == null) {
+                try rep.next(c, .getattr);
+                const a = try readAttrs(&rep.r);
+                j.known[f] = a.size;
+                var off: u64 = c.opts.chunk;
+                while (off < a.size) : (off += c.opts.chunk) try j.pieces.append(j.gpa, .{ .file = f, .offset = off });
+            }
+            try rep.next(c, .read);
+            _ = try rep.r.word(); // eof
+            const data = try rep.r.bytes();
+            const total = j.known[f].?;
+            if (j.bufs[f] == null) j.bufs[f] = try j.gpa.alloc(u8, total);
+            if (p.offset + data.len > total) return error.ShortReply;
+            @memcpy(j.bufs[f].?[p.offset..][0..data.len], data);
+        }
+        fn failed(j: *ReadJob, i: usize, err: anyerror) void {
+            j.errs[j.pieces.items[i].file] = err;
+        }
+    };
+
+    /// Reads several files of one directory with every READ in flight at once: PUTFH, LOOKUP, (GETATTR size), READ per megabyte. sizes[i] may be null when unknown. out[i].bytes is the file, or null with out[i].err set.
+    pub fn readMany(c: *Client, gpa: std.mem.Allocator, dir: Fh, names: []const []const u8, sizes: []const ?u64, out: []ReadResult) !void {
+        std.debug.assert(names.len == sizes.len and names.len == out.len);
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        var job: ReadJob = .{ .c = c, .gpa = gpa, .dir = dir, .names = names, .known = try gpa.dupe(?u64, sizes), .bufs = try gpa.alloc(?[]u8, names.len), .errs = try gpa.alloc(?anyerror, names.len) };
+        defer gpa.free(job.known);
+        defer gpa.free(job.bufs);
+        defer gpa.free(job.errs);
+        defer job.pieces.deinit(gpa);
+        @memset(job.bufs, null);
+        errdefer for (job.bufs) |b| if (b) |x| gpa.free(x);
+        try c.runBatch(gpa, ReadJob, &job);
+        for (out, 0..) |*o, i| {
+            if (job.errs[i]) |e| {
+                if (job.bufs[i]) |b| gpa.free(b);
+                o.* = .{ .err = e };
+            } else o.* = .{ .bytes = job.bufs[i] orelse try gpa.alloc(u8, 0) };
+        }
+    }
+
+    /// One file of dir, whole, in memory. size may be null.
+    pub fn readFile(c: *Client, gpa: std.mem.Allocator, dir: Fh, name: []const u8, size: ?u64) ![]u8 {
+        var out: [1]ReadResult = undefined;
+        try c.readMany(gpa, dir, &.{name}, &.{size}, &out);
+        if (out[0].err) |e| return e;
+        return out[0].bytes.?;
+    }
+
+    /// A file by its path below the root: the directory is looked up first.
+    pub fn readPath(c: *Client, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
+        const dir_path = std.fs.path.dirname(path) orelse "";
+        const dir = try c.lookup(null, dir_path);
+        return c.readFile(gpa, dir, std.fs.path.basename(path), null);
+    }
+
+    /// Up to `len` bytes of fh at offset, in one READ, and whether that reached the end.
+    pub fn readRange(c: *Client, gpa: std.mem.Allocator, fh: Fh, offset: u64, len: u32, eof: ?*bool) ![]u8 {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        var attempt: u32 = 0;
+        while (true) : (attempt += 1) {
+            return c.readRangeOnce(gpa, fh, offset, len, eof) catch |err| switch (err) {
+                error.SessionLost, error.ConnectionLost => if (attempt == 0) {
+                    try c.reopen();
+                    continue;
+                } else err,
+                else => err,
+            };
+        }
+    }
+
+    fn readRangeOnce(c: *Client, gpa: std.mem.Allocator, fh: Fh, offset: u64, len: u32, eof: ?*bool) ![]u8 {
+        var req = try c.begin(0);
+        try req.op(.putfh);
+        try req.w.bytes(fh.slice());
+        try req.op(.read);
+        try req.w.fixed(&anonymous);
+        try req.w.hyper(offset);
+        try req.w.word(@min(len, c.opts.chunk));
+        try c.send(&req);
+        var rep = try c.receive(c.gpa);
+        defer c.gpa.free(rep.buf);
+        try rep.next(c, .sequence);
+        try rep.skipSequence();
+        try rep.next(c, .putfh);
+        try rep.next(c, .read);
+        const at_end = (try rep.r.word()) == 1;
+        if (eof) |e| e.* = at_end;
+        return gpa.dupe(u8, try rep.r.bytes());
+    }
+
+    /// The batch engine: fill the slots with compounds, drain the replies in whatever order they come, repeat until every piece is done. A lost session is made again once and the whole job rerun.
+    fn runBatch(c: *Client, gpa: std.mem.Allocator, comptime Job: type, job: *Job) !void {
+        var xids: std.ArrayList(u32) = .empty;
+        defer xids.deinit(gpa);
+        var attempt: u32 = 0;
+        retry: while (true) : (attempt += 1) {
+            try job.reset();
+            xids.clearRetainingCapacity();
+            var next: usize = 0;
+            var in_flight: u32 = 0;
+            var done: usize = 0;
+            var lost = false;
+            while (done < job.count()) {
+                while (next < job.count() and in_flight < c.slots) : (next += 1) {
+                    var req = try c.begin(in_flight); // slots 0..in_flight-1 are free this round: every round drains fully
+                    try job.build(next, &req);
+                    try xids.append(gpa, req.xid);
+                    c.send(&req) catch |err| {
+                        if (attempt > 0) return err;
+                        try c.reopen();
+                        continue :retry;
+                    };
+                    in_flight += 1;
+                }
+                while (in_flight > 0) : (in_flight -= 1) {
+                    var rep = c.receive(gpa) catch |err| {
+                        if (attempt > 0 or err == error.OutOfMemory) return err;
+                        try c.reopen();
+                        continue :retry;
+                    };
+                    defer gpa.free(rep.buf);
+                    const i = for (xids.items, 0..) |x, k| {
+                        if (x == rep.xid) break k;
+                    } else return error.UnexpectedOp;
+                    job.take(i, &rep) catch |err| switch (err) {
+                        error.SessionLost => lost = true,
+                        error.OutOfMemory => return err,
+                        else => job.failed(i, err),
+                    };
+                    done += 1;
+                }
+                if (lost) {
+                    if (attempt > 0) return error.SessionLost;
+                    try c.reopen();
+                    continue :retry;
+                }
+            }
+            return;
+        }
+    }
+};
+
+/// `nfs://host[:port]/path`, the way glance and vitrine name a file or directory on a server.
+pub const Url = struct { host: []const u8, port: u16, path: []const u8 };
+
+pub fn parseUrl(arg: []const u8, default_port: u16) ?Url {
+    const prefix = "nfs://";
+    if (!std.mem.startsWith(u8, arg, prefix)) return null;
+    const rest = arg[prefix.len..];
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+    var host = rest[0..slash];
+    var port: u16 = default_port;
+    if (host.len > 0 and host[0] == '[') { // [v6]:port
+        const close = std.mem.indexOfScalar(u8, host, ']') orelse return null;
+        if (close + 1 < host.len and host[close + 1] == ':') port = std.fmt.parseInt(u16, host[close + 2 ..], 10) catch return null;
+        host = host[1..close];
+    } else if (std.mem.lastIndexOfScalar(u8, host, ':')) |colon| {
+        port = std.fmt.parseInt(u16, host[colon + 1 ..], 10) catch return null;
+        host = host[0..colon];
+    }
+    if (host.len == 0) return null;
+    return .{ .host = host, .port = port, .path = if (slash < rest.len) rest[slash + 1 ..] else "" };
+}
+
+test "nfs urls" {
+    const u = parseUrl("nfs://192.168.88.22:20490/2013-01 Lisbon/IMG_0001.JPG", 2049).?;
+    try std.testing.expectEqualStrings("192.168.88.22", u.host);
+    try std.testing.expectEqual(@as(u16, 20490), u.port);
+    try std.testing.expectEqualStrings("2013-01 Lisbon/IMG_0001.JPG", u.path);
+    const v = parseUrl("nfs://nas/", 2049).?;
+    try std.testing.expectEqual(@as(u16, 2049), v.port);
+    try std.testing.expectEqualStrings("", v.path);
+    try std.testing.expect(parseUrl("nfs://nas", 2049) != null);
+    try std.testing.expect(parseUrl("/Volumes/x", 2049) == null);
+    try std.testing.expect(parseUrl("nfs://:1/", 2049) == null);
+}
+
+test "a fattr4 with type, size and mtime decodes in attribute order" {
+    var w: xdr.Writer = .{ .gpa = std.testing.allocator };
+    defer w.deinit();
+    try w.word(2); // two bitmap words
+    try w.word((1 << Attr.kind) | (1 << Attr.size));
+    try w.word(1 << (Attr.time_modify - 32));
+    var vals: xdr.Writer = .{ .gpa = std.testing.allocator };
+    defer vals.deinit();
+    try vals.word(1); // NF4REG
+    try vals.hyper(2_842_857);
+    try vals.hyper(1_700_000_000); // seconds
+    try vals.word(250_000_000); // nanos
+    try w.bytes(vals.list.items);
+    var r: xdr.Reader = .{ .data = w.list.items };
+    const a = try Client.readAttrs(&r);
+    try std.testing.expectEqual(Kind.reg, a.kind);
+    try std.testing.expectEqual(@as(u64, 2_842_857), a.size);
+    try std.testing.expectEqual(@as(i64, 1_700_000_000_250), a.mtime_ms);
+}
+
+test "status names" {
+    try std.testing.expectEqualStrings("noent", statusName(2));
+    try std.testing.expectEqualStrings("no_grace", statusName(10033));
+}

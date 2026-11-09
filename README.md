@@ -1,3 +1,141 @@
 # tender
 
+An NFSv4.1/4.2 client for programs that only read, in Zig 0.17, with a C ABI
+for everything else. A tender is the small boat that serves a barge; this one
+was grown from the clients written for glance
+(Zig) and vitrine
+(Babashka) against [barge](https://github.com/artmsh/barge), and it talks to any
+NFSv4.1 server.
 
+What it does: one TCP connection, one session, and every slot of that session
+in flight at once when there is more than one thing to ask. It lists
+directories with READDIR carrying attributes, so a whole tree is known without
+a single GETATTR per file, and it reads files with READ carrying the anonymous
+stateid, so there is no OPEN, no CLOSE, no lock and nothing for a server to
+reclaim after a restart. It never writes.
+
+What it does not do: OPEN, locks, delegations, the back channel, pNFS, writes,
+or anything an NFSv4.2 server adds for writers. It sends `minorversion 2` by
+default because nothing it sends differs from 4.1; set `.minor = 1` for a
+server that only speaks 4.1.
+
+## From Zig
+
+`build.zig.zon`:
+
+```zig
+.tender = .{ .path = "../tender" },   // or .url + .hash once it is published
+```
+
+`build.zig`:
+
+```zig
+const tender = b.dependency("tender", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("tender", tender.module("tender"));
+```
+
+Then:
+
+```zig
+const tender = @import("tender");
+
+var c = try tender.Client.connect(io, gpa, "192.168.88.22", 20490, .{ .owner = "glance" });
+defer c.close();                       // DESTROY_SESSION, DESTROY_CLIENTID, close
+try c.startKeepAlive();                // a SEQUENCE every half lease, for a client that sits idle
+
+const dir = try c.lookup(null, "2013-01 Lisbon");         // PUTROOTFH, LOOKUP…, GETFH
+const entries = try c.listDir(gpa, dir);                  // READDIR with kind, size, mtime, fileid, handle
+defer tender.Client.freeEntries(gpa, entries);
+
+const bytes = try c.readFile(gpa, dir, entries[0].name, entries[0].size());   // every megabyte in flight at once
+defer gpa.free(bytes);
+
+// Several files or several directories at once: one batch, all slots busy.
+var out: [4]tender.ReadResult = undefined;
+try c.readMany(gpa, dir, &names, &sizes, &out);
+var lists: [16][]tender.Entry = undefined;
+try c.listMany(gpa, &dir_handles, &lists);
+```
+
+`Options`: `owner` (EXCHANGE_ID owner and the compound tag the server logs),
+`auth` (`.none` or `.sys`; `Auth.current()` fills uid, gid and host name),
+`minor`, `slots` (64), `chunk` (1 MiB per READ; the reply size asked for is
+`chunk + 4096`), `timeout_ms` (10 s, 0 = forever; a reply that does not come
+fails the call and the connection, like a soft mount), `reclaim_complete`
+(off; a client that never OPENs does not owe one, and barge writes a client
+record to disk when it gets one), `log`.
+
+Errors: `NotFound`, `AccessDenied`, `NotDirectory`, `StaleHandle` for the
+statuses a reader meets; `NfsError` for the rest, with the number in
+`client.last_status` and its name from `statusName`. A lost session is made
+again once and the call rerun; if that fails too the error is `SessionLost`.
+`ConnectionLost` covers a dropped socket and the timeout.
+
+## From C, Babashka, and anything with an FFI
+
+`zig build` makes `zig-out/lib/libtender.dylib` (or `.so`) and installs
+`include/tender.h`. The same calls, flat:
+
+```c
+tender_client *c = tender_connect("192.168.88.22", 20490, "cine", 10000, 1, 0);
+tender_fh root; tender_root(c, &root);
+tender_entry *entries; uint32_t n;
+tender_listdir(c, &root, &entries, &n);
+uint8_t *bytes; uint64_t len;
+tender_read(c, &root, tender_entry_name(entries, 0), tender_entry_size(entries, 0), &bytes, &len);
+tender_free(bytes, len); tender_free_entries(entries, n); tender_close(c);
+```
+
+`bb/tender.clj` is the Babashka namespace over that, with the shape vitrine's
+own `vitrine.nfs` had, so vitrine can swap one for the other:
+
+```clojure
+(require '[tender :as nfs])
+(def c (nfs/connect "nfs://192.168.88.22:20490/" {:owner "vitrine" :timeout 10000}))
+(nfs/list-dir c (nfs/root c))       ; [{:name :type :size :mtime :fileid :fh :error} …]
+(nfs/read-file c "2013-01 Lisbon/IMG_0001.JPG")   ; bytes, or nil when there is no such file
+(nfs/walk c)                        ; every file below the root, a level at a time, dot names skipped
+(nfs/close! c)
+```
+
+It finds the library at `zig-out/lib/` of this repo or `~/projects/tender`,
+or wherever `TENDER_LIB` points. `bb ls`, `bb cat` and `bb walk` take an
+`nfs://` URL.
+
+## The CLI
+
+```
+tender ls   nfs://host:port/path        kind, size, mtime and name of every entry
+tender stat nfs://host:port/path        the attributes of one file or directory
+tender cat  nfs://host:port/path > out  the file
+tender walk nfs://host:port/path        every directory below the path, all of a level at once, and counts
+```
+
+With `--owner NAME`, `--timeout MS`, `--port N` for a URL without one, `--sys`
+for AUTH_SYS, `--print` to list every path on `walk`, and `-v` for one line per
+session event.
+
+## Tests
+
+`zig build test` runs the unit tests (XDR, bitmaps and attribute decoding,
+URLs). `scripts/smoke.sh` (also `bb smoke`) starts a local barge on a fixture
+tree and checks the CLI and the Babashka namespace against the files on disk:
+entry and file counts, byte-identical reads, a missing file, and that the
+server saw no OPEN. It expects barge and a fixture at the paths in the script
+or in `BARGE` and `FIXTURE`.
+
+## Numbers
+
+On the fixture served by barge on the same Mac: a walk of 401 directories and
+20,003 files is 402 READDIR compounds in about 1.5 s, 64 in flight, one 1 MiB
+reply per directory. On a NAS over Wi-Fi the same walk through a kernel mount
+is 918 compounds, one after the other, and takes five times as long; the
+measurements are in vitrine Part 3.
+
+## Protocol references
+
+RFC 8881 (NFSv4.1): sessions and slots §2.10.6, COMPOUND §16.2, READDIR
+§18.23, READ §18.22 and the anonymous stateid §8.2.3, EXCHANGE_ID §18.35,
+CREATE_SESSION §18.36, SEQUENCE §18.46. RFC 7862 (NFSv4.2) §1.2 on why a
+4.2 client may use nothing 4.2 added. RFC 5531 (ONC RPC) §11 record marking
+and Appendix A for AUTH_SYS. RFC 4506 (XDR) §4.10 padding.

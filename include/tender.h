@@ -1,0 +1,75 @@
+/* tender: an NFSv4.1/4.2 client for programs that only read. C ABI of libtender.
+ *
+ * Every function that can fail returns 0 on success or a negative code:
+ *   -1 NFS error, the status is in tender_last_status()
+ *   -2 not found (NFS4ERR_NOENT)
+ *   -3 connection lost, or no reply within the timeout
+ *   -4 out of memory, or a bad argument
+ *   -5 the session was lost and could not be made again
+ * A client is used from one thread at a time per call; calls serialize on its mutex.
+ */
+#ifndef TENDER_H
+#define TENDER_H
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct tender_client tender_client;
+
+typedef struct {
+    uint8_t bytes[128];
+    uint32_t len;
+} tender_fh;
+
+/* kind: 1 regular file, 2 directory, 5 symlink; the NFSv4 nfs_ftype4 values. */
+typedef struct {
+    const char *name;   /* NUL-terminated UTF-8 */
+    uint32_t name_len;
+    uint32_t kind;
+    uint64_t size;
+    int64_t mtime_ms;   /* milliseconds since the epoch */
+    uint64_t fileid;
+    uint32_t error;     /* rdattr_error: nonzero when the server could not describe the entry */
+    tender_fh fh;
+} tender_entry;
+
+/* owner may be NULL ("tender"); it is the EXCHANGE_ID owner and the tag on every compound.
+ * timeout_ms 0 waits forever. keep_alive != 0 starts a thread that renews the lease.
+ * auth_sys != 0 sends AUTH_SYS with this process's uid and gid; 0 sends AUTH_NONE. */
+tender_client *tender_connect(const char *host, uint16_t port, const char *owner, uint32_t timeout_ms, int keep_alive, int auth_sys);
+void tender_close(tender_client *c);
+
+int tender_root(tender_client *c, tender_fh *out);
+int tender_lookup(tender_client *c, const tender_fh *base /* NULL = root */, const char *path, tender_fh *out);
+int tender_stat(tender_client *c, const tender_fh *fh, tender_entry *out); /* name is "" */
+
+int tender_listdir(tender_client *c, const tender_fh *dir, tender_entry **out, uint32_t *count);
+void tender_free_entries(tender_entry *entries, uint32_t count);
+/* Accessors for FFI users that would rather not lay out tender_entry themselves. */
+const char *tender_entry_name(const tender_entry *entries, uint32_t i);
+uint32_t tender_entry_kind(const tender_entry *entries, uint32_t i);
+uint64_t tender_entry_size(const tender_entry *entries, uint32_t i);
+int64_t tender_entry_mtime_ms(const tender_entry *entries, uint32_t i);
+uint64_t tender_entry_fileid(const tender_entry *entries, uint32_t i);
+uint32_t tender_entry_error(const tender_entry *entries, uint32_t i);
+void tender_entry_fh(const tender_entry *entries, uint32_t i, tender_fh *out);
+
+/* size_hint < 0 when unknown. The bytes are freed with tender_free(out, len). */
+int tender_read(tender_client *c, const tender_fh *dir, const char *name, int64_t size_hint, uint8_t **out, uint64_t *len);
+int tender_read_path(tender_client *c, const char *path, uint8_t **out, uint64_t *len);
+int tender_read_range(tender_client *c, const tender_fh *fh, uint64_t offset, uint32_t len, uint8_t **out, uint64_t *out_len, int *eof);
+void tender_free(uint8_t *p, uint64_t len);
+
+uint32_t tender_last_status(tender_client *c);
+const char *tender_status_name(uint32_t status);
+uint32_t tender_slots(tender_client *c);
+uint32_t tender_max_response(tender_client *c);
+uint32_t tender_lease(tender_client *c);
+const char *tender_version(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

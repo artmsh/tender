@@ -1,0 +1,203 @@
+//! The C ABI of tender, built as libtender: the same client behind flat
+//! functions and plain structs, for babashka.ffi, ctypes, and anything else
+//! that can call C. Every function that fails returns a negative code and
+//! leaves the NFS status, when there is one, in tender_last_status.
+//!
+//! Return codes: 0 ok, -1 NFS error (see tender_last_status), -2 not found,
+//! -3 connection lost or timed out, -4 out of memory or bad argument,
+//! -5 session lost twice over.
+const std = @import("std");
+const tender = @import("root.zig");
+const Client = tender.Client;
+
+const gpa = std.heap.c_allocator;
+var threaded: std.Io.Threaded = undefined;
+/// 0 not made, 1 being made, 2 ready: one Io for the whole library, made on first use.
+var io_state: std.atomic.Value(u8) = .init(0);
+fn io() std.Io {
+    if (io_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+        threaded = std.Io.Threaded.init(gpa, .{});
+        io_state.store(2, .release);
+    } else while (io_state.load(.acquire) != 2) std.atomic.spinLoopHint();
+    return threaded.io();
+}
+
+pub const CFh = extern struct {
+    bytes: [tender.fh_size]u8,
+    len: u32,
+
+    fn from(f: tender.Fh) CFh {
+        var c: CFh = .{ .bytes = undefined, .len = f.len };
+        @memcpy(c.bytes[0..f.len], f.slice());
+        return c;
+    }
+    fn to(c: *const CFh) ?tender.Fh {
+        return tender.Fh.from(c.bytes[0..@min(c.len, tender.fh_size)]) catch null;
+    }
+};
+
+pub const CEntry = extern struct {
+    name: [*:0]u8,
+    name_len: u32,
+    kind: u32,
+    size: u64,
+    mtime_ms: i64,
+    fileid: u64,
+    err: u32,
+    fh: CFh,
+};
+
+fn code(err: anyerror) c_int {
+    return switch (err) {
+        error.NotFound => -2,
+        error.ConnectionLost, error.Timeout, error.Fragmented, error.RpcRejected => -3,
+        error.OutOfMemory, error.BadHandle => -4,
+        error.SessionLost => -5,
+        else => -1,
+    };
+}
+
+var hostname_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+
+/// owner may be NULL ("tender"). timeout_ms 0 waits forever. keep_alive != 0 starts the lease thread. auth_sys != 0 sends AUTH_SYS with this process's uid and gid.
+export fn tender_connect(host: [*:0]const u8, port: u16, owner: ?[*:0]const u8, timeout_ms: u32, keep_alive: c_int, auth_sys: c_int) ?*Client {
+    const opts: tender.Options = .{
+        .owner = if (owner) |o| std.mem.span(o) else "tender",
+        .timeout_ms = timeout_ms,
+        .auth = if (auth_sys != 0) tender.Auth.current(&hostname_buf) else .none,
+    };
+    const c = Client.connect(io(), gpa, std.mem.span(host), port, opts) catch return null;
+    if (keep_alive != 0) c.startKeepAlive() catch {};
+    return c;
+}
+
+export fn tender_close(c: *Client) void {
+    c.close();
+}
+
+export fn tender_root(c: *Client, out: *CFh) c_int {
+    const fh = c.root() catch |e| return code(e);
+    out.* = CFh.from(fh);
+    return 0;
+}
+
+/// base NULL means the export's root.
+export fn tender_lookup(c: *Client, base: ?*const CFh, path: [*:0]const u8, out: *CFh) c_int {
+    const b: ?tender.Fh = if (base) |p| (p.to() orelse return -4) else null;
+    const fh = c.lookup(b, std.mem.span(path)) catch |e| return code(e);
+    out.* = CFh.from(fh);
+    return 0;
+}
+
+/// Fills out with the kind, size, mtime (ms since the epoch) and fileid of fh; kind as in tender.h.
+export fn tender_stat(c: *Client, fh: *const CFh, out: *CEntry) c_int {
+    const f = fh.to() orelse return -4;
+    const a = c.getattr(f, null) catch |e| return code(e);
+    out.* = .{ .name = @constCast(""), .name_len = 0, .kind = @intFromEnum(a.kind), .size = a.size, .mtime_ms = a.mtime_ms, .fileid = a.fileid, .err = 0, .fh = fh.* };
+    return 0;
+}
+
+/// *out gets an array of *count entries, freed with tender_free_entries.
+export fn tender_listdir(c: *Client, dir: *const CFh, out: *?[*]CEntry, count: *u32) c_int {
+    const d = dir.to() orelse return -4;
+    const entries = c.listDir(gpa, d) catch |e| return code(e);
+    defer Client.freeEntries(gpa, entries);
+    const arr = gpa.alloc(CEntry, entries.len) catch return -4;
+    var made: usize = 0;
+    errdefer tender_free_entries(arr.ptr, @intCast(made));
+    for (entries, 0..) |e, i| {
+        const z = gpa.allocSentinel(u8, e.name.len, 0) catch {
+            tender_free_entries(arr.ptr, @intCast(made));
+            return -4;
+        };
+        @memcpy(z, e.name);
+        arr[i] = .{ .name = z, .name_len = @intCast(e.name.len), .kind = @intFromEnum(e.attrs.kind), .size = e.attrs.size, .mtime_ms = e.attrs.mtime_ms, .fileid = e.attrs.fileid, .err = e.attrs.rdattr_error, .fh = CFh.from(e.attrs.fh) };
+        made += 1;
+    }
+    out.* = arr.ptr;
+    count.* = @intCast(entries.len);
+    return 0;
+}
+
+export fn tender_free_entries(entries: ?[*]CEntry, count: u32) void {
+    const arr = (entries orelse return)[0..count];
+    for (arr) |e| gpa.free(e.name[0..e.name_len :0]);
+    gpa.free(arr);
+}
+
+export fn tender_entry_name(entries: [*]const CEntry, i: u32) [*:0]const u8 {
+    return entries[i].name;
+}
+export fn tender_entry_kind(entries: [*]const CEntry, i: u32) u32 {
+    return entries[i].kind;
+}
+export fn tender_entry_size(entries: [*]const CEntry, i: u32) u64 {
+    return entries[i].size;
+}
+export fn tender_entry_mtime_ms(entries: [*]const CEntry, i: u32) i64 {
+    return entries[i].mtime_ms;
+}
+export fn tender_entry_fileid(entries: [*]const CEntry, i: u32) u64 {
+    return entries[i].fileid;
+}
+export fn tender_entry_error(entries: [*]const CEntry, i: u32) u32 {
+    return entries[i].err;
+}
+export fn tender_entry_fh(entries: [*]const CEntry, i: u32, out: *CFh) void {
+    out.* = entries[i].fh;
+}
+
+/// The whole file name in dir. size_hint < 0 means unknown. *out is freed with tender_free.
+export fn tender_read(c: *Client, dir: *const CFh, name: [*:0]const u8, size_hint: i64, out: *?[*]u8, len: *u64) c_int {
+    const d = dir.to() orelse return -4;
+    const size: ?u64 = if (size_hint < 0) null else @intCast(size_hint);
+    const bytes = c.readFile(gpa, d, std.mem.span(name), size) catch |e| return code(e);
+    out.* = bytes.ptr;
+    len.* = bytes.len;
+    return 0;
+}
+
+/// The whole file at path below the root. *out is freed with tender_free.
+export fn tender_read_path(c: *Client, path: [*:0]const u8, out: *?[*]u8, len: *u64) c_int {
+    const bytes = c.readPath(gpa, std.mem.span(path)) catch |e| return code(e);
+    out.* = bytes.ptr;
+    len.* = bytes.len;
+    return 0;
+}
+
+/// Up to len bytes of fh at offset in one READ; *eof set when that reached the end. *out is freed with tender_free.
+export fn tender_read_range(c: *Client, fh: *const CFh, offset: u64, len: u32, out: *?[*]u8, out_len: *u64, eof: *c_int) c_int {
+    const f = fh.to() orelse return -4;
+    var at_end = false;
+    const bytes = c.readRange(gpa, f, offset, len, &at_end) catch |e| return code(e);
+    out.* = bytes.ptr;
+    out_len.* = bytes.len;
+    eof.* = @intFromBool(at_end);
+    return 0;
+}
+
+export fn tender_free(p: ?[*]u8, len: u64) void {
+    gpa.free((p orelse return)[0..len]);
+}
+
+export fn tender_last_status(c: *Client) u32 {
+    return c.last_status;
+}
+export fn tender_status_name(status: u32) [*:0]const u8 {
+    return switch (status) {
+        inline 0, 1, 2, 5, 13, 17, 20, 21, 22, 28, 30, 63, 70, 10001, 10003, 10004, 10005, 10006, 10008, 10011, 10013, 10021, 10022, 10025, 10033, 10036, 10037, 10052, 10053, 10078 => |s| comptime (tender.statusName(s) ++ ""),
+        else => "nfs error",
+    };
+}
+export fn tender_slots(c: *Client) u32 {
+    return c.slots;
+}
+export fn tender_max_response(c: *Client) u32 {
+    return c.max_response;
+}
+export fn tender_lease(c: *Client) u32 {
+    return c.lease;
+}
+export fn tender_version() [*:0]const u8 {
+    return tender.version;
+}

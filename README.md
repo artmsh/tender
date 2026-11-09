@@ -71,6 +71,10 @@ statuses a reader meets; `NfsError` for the rest, with the number in
 again once and the call rerun; if that fails too the error is `SessionLost`.
 `ConnectionLost` covers a dropped socket and the timeout.
 
+`examples/glance-adapter.zig` is glance Part 6 on tender: the sixty lines that
+replaced its five hundred, built and run against barge. cine can start from
+the same shape.
+
 ## From C, Babashka, and anything with an FFI
 
 `zig build` makes `zig-out/lib/libtender.dylib` (or `.so`) and installs

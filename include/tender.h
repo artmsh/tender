@@ -46,6 +46,10 @@ int tender_lookup(tender_client *c, const tender_fh *base /* NULL = root */, con
 int tender_stat(tender_client *c, const tender_fh *fh, tender_entry *out); /* name is "" */
 
 int tender_listdir(tender_client *c, const tender_fh *dir, tender_entry **out, uint32_t *count);
+/* Lists several directories with every READDIR in flight at once. out[i]/counts[i] get dirs[i]'s entries;
+ * a directory the server refused gets NULL, 0 and its code in codes[i]. Returns 0, or the first non-zero code.
+ * Free each out[i] with tender_free_entries. */
+int tender_listmany(tender_client *c, const tender_fh *dirs, uint32_t n, tender_entry **out, uint32_t *counts, int *codes);
 void tender_free_entries(tender_entry *entries, uint32_t count);
 /* Accessors for FFI users that would rather not lay out tender_entry themselves. */
 const char *tender_entry_name(const tender_entry *entries, uint32_t i);

@@ -762,25 +762,28 @@ pub const Client = struct {
 
     /// Lists several directories with every READDIR in flight at once, as many as there are slots. out[i] gets dirs[i]'s entries; a directory the server refused gets an empty list and its error is returned after the rest.
     pub fn listMany(c: *Client, gpa: std.mem.Allocator, dirs: []const Fh, out: [][]Entry) !void {
-        std.debug.assert(dirs.len == out.len);
+        const errs = try gpa.alloc(?anyerror, dirs.len);
+        defer gpa.free(errs);
+        try c.listManyWithErrors(gpa, dirs, out, errs);
+        for (errs) |e| if (e) |x| return x;
+    }
+
+    /// listMany with the error of each directory in errs[i] (null when it was listed). Fails only when the batch itself could not run.
+    pub fn listManyWithErrors(c: *Client, gpa: std.mem.Allocator, dirs: []const Fh, out: [][]Entry, errs: []?anyerror) !void {
+        std.debug.assert(dirs.len == out.len and dirs.len == errs.len);
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        var job: ListJob = .{ .c = c, .gpa = gpa, .dirs = dirs, .lists = try gpa.alloc(std.ArrayList(Entry), dirs.len), .errs = try gpa.alloc(?anyerror, dirs.len) };
+        var job: ListJob = .{ .c = c, .gpa = gpa, .dirs = dirs, .lists = try gpa.alloc(std.ArrayList(Entry), dirs.len), .errs = errs };
         defer gpa.free(job.lists);
-        defer gpa.free(job.errs);
         defer job.pieces.deinit(gpa);
         @memset(job.lists, .empty);
+        @memset(errs, null);
         errdefer for (job.lists) |*l| {
             for (l.items) |e| gpa.free(e.name);
             l.deinit(gpa);
         };
         try c.runBatch(gpa, ListJob, &job);
-        var first_err: ?anyerror = null;
-        for (job.lists, 0..) |*l, i| {
-            out[i] = try l.toOwnedSlice(gpa);
-            if (job.errs[i]) |e| first_err = first_err orelse e;
-        }
-        if (first_err) |e| return e;
+        for (job.lists, 0..) |*l, i| out[i] = try l.toOwnedSlice(gpa);
     }
 
     const ReadJob = struct {

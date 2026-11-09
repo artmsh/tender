@@ -119,6 +119,56 @@ export fn tender_listdir(c: *Client, dir: *const CFh, out: *?[*]CEntry, count: *
     return 0;
 }
 
+/// Lists several directories with every READDIR in flight at once. For each dirs[i], out[i] gets its entries
+/// and counts[i] their number; a directory the server refused gets NULL, 0 and its code in codes[i] (0 = ok).
+/// Returns 0 when every directory was listed, else the first non-zero code. Free each out[i] with tender_free_entries.
+export fn tender_listmany(c: *Client, dirs: [*]const CFh, n: u32, out: [*]?[*]CEntry, counts: [*]u32, codes: [*]c_int) c_int {
+    for (0..n) |i| {
+        out[i] = null;
+        counts[i] = 0;
+        codes[i] = 0;
+    }
+    const fhs = gpa.alloc(tender.Fh, n) catch return -4;
+    defer gpa.free(fhs);
+    for (0..n) |i| fhs[i] = dirs[i].to() orelse return -4;
+    const lists = gpa.alloc([]tender.Entry, n) catch return -4;
+    defer gpa.free(lists);
+    const errs = gpa.alloc(?anyerror, n) catch return -4;
+    defer gpa.free(errs);
+    c.listManyWithErrors(gpa, fhs, lists, errs) catch |e| return code(e);
+    var first: c_int = 0;
+    for (0..n) |i| {
+        const entries = lists[i];
+        defer Client.freeEntries(gpa, entries);
+        if (errs[i]) |e| {
+            codes[i] = code(e);
+            if (first == 0) first = codes[i];
+            continue;
+        }
+        const arr = gpa.alloc(CEntry, entries.len) catch {
+            codes[i] = -4;
+            if (first == 0) first = -4;
+            continue;
+        };
+        var made: usize = 0;
+        for (entries, 0..) |e, k| {
+            const z = gpa.allocSentinel(u8, e.name.len, 0) catch break;
+            @memcpy(z, e.name);
+            arr[k] = .{ .name = z, .name_len = @intCast(e.name.len), .kind = @intFromEnum(e.attrs.kind), .size = e.attrs.size, .mtime_ms = e.attrs.mtime_ms, .fileid = e.attrs.fileid, .err = e.attrs.rdattr_error, .fh = CFh.from(e.attrs.fh) };
+            made += 1;
+        }
+        if (made != entries.len) {
+            tender_free_entries(arr.ptr, @intCast(made));
+            codes[i] = -4;
+            if (first == 0) first = -4;
+            continue;
+        }
+        out[i] = arr.ptr;
+        counts[i] = @intCast(entries.len);
+    }
+    return first;
+}
+
 export fn tender_free_entries(entries: ?[*]CEntry, count: u32) void {
     const arr = (entries orelse return)[0..count];
     for (arr) |e| gpa.free(e.name[0..e.name_len :0]);

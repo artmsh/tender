@@ -50,11 +50,11 @@ pub const CEntry = extern struct {
 fn code(err: anyerror) c_int {
     return switch (err) {
         error.NotFound => -2,
-        error.ConnectionLost, error.Fragmented, error.RpcRejected => -3,
-        error.Timeout => -6,
         error.OutOfMemory, error.BadHandle => -4,
         error.SessionLost => -5,
-        else => -1,
+        error.Timeout => -6,
+        error.NfsError, error.AccessDenied, error.NotDirectory, error.StaleHandle, error.UnknownAttribute, error.ShortReply, error.UnexpectedOp => -1,
+        else => -3, // the connection: refused, reset, closed, or a reply that was not RPC
     };
 }
 

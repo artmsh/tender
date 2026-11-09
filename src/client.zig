@@ -543,11 +543,14 @@ pub const Client = struct {
         }
     };
 
-    /// A read that failed: the socket's receive timeout is error.Timeout, which no call retries, because the server is there and not answering and a second wait would only double the first; anything else is the connection gone, which is retried once on a new session. Either way this connection is finished.
-    fn readFailed(c: *Client, e: anyerror) anyerror {
+    /// A read that failed. The socket's receive timeout comes back from the threaded Io as an unexpected EAGAIN, so it is recognised by the clock: a read that failed after the timeout had run is error.Timeout, which no call retries, because the server is there and not answering and a second wait would only double the first. Anything else is the connection gone, retried once on a new session. Either way this connection is finished.
+    fn readFailed(c: *Client, e: anyerror, since: Io.Clock.Timestamp) anyerror {
         c.dead = true;
-        return switch (e) {
-            error.WouldBlock, error.Timeout, error.TimedOut => error.Timeout,
+        const waited = since.durationTo(Io.Clock.Timestamp.now(c.io, .awake)).raw.toMilliseconds();
+        const timed_out = c.opts.timeout_ms > 0 and waited + 100 >= @as(i64, c.opts.timeout_ms);
+        if (c.reader.err) |under| if (under == error.ConnectionTimedOut) return error.Timeout;
+        return if (timed_out) error.Timeout else switch (e) {
+            error.OutOfMemory => e,
             else => error.ConnectionLost,
         };
     }
@@ -555,14 +558,15 @@ pub const Client = struct {
     /// One record off the connection, its RPC header checked. With several in flight they come back in the server's order; `xid` says whose.
     pub fn receive(c: *Client, gpa: std.mem.Allocator) !Reply {
         const rd = &c.reader.interface;
+        const since = Io.Clock.Timestamp.now(c.io, .awake);
         var mark_bytes: [4]u8 = undefined;
-        rd.readSliceAll(&mark_bytes) catch |e| return c.readFailed(e);
+        rd.readSliceAll(&mark_bytes) catch |e| return c.readFailed(e, since);
         const mark = std.mem.readInt(u32, &mark_bytes, .big);
         if (mark & 0x80000000 == 0) return error.Fragmented;
         const len = mark & 0x7fffffff;
         const buf = try gpa.alloc(u8, len);
         errdefer gpa.free(buf);
-        rd.readSliceAll(buf) catch |e| return c.readFailed(e);
+        rd.readSliceAll(buf) catch |e| return c.readFailed(e, since);
         var rep: Reply = .{ .buf = buf, .r = .{ .data = buf }, .xid = 0, .status = 0, .count = 0 };
         rep.xid = try rep.r.word();
         if (try rep.r.word() != 1) return error.RpcRejected; // REPLY

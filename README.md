@@ -78,6 +78,13 @@ first. After either, the next call makes a new session by itself.
 replaced its five hundred, built and run against barge. cine can start from
 the same shape.
 
+A process that wants several connections, so that calls do not queue on one
+client's mutex, gives each `connect` its own `owner`: the owner is the
+client's identity to the server (RFC 8881 §18.35), and a second EXCHANGE_ID
+under the same owner with a new verifier is that client restarting, which
+ends the first session with `NFS4ERR_BADSESSION`. vitrine Part 3 keeps six,
+`vitrine-0` to `vitrine-5`, one per request a browser has in flight.
+
 ## From C, Babashka, and anything with an FFI
 
 `zig build` makes `zig-out/lib/libtender.dylib` (or `.so`) and installs

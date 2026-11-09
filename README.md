@@ -122,6 +122,12 @@ With `--owner NAME`, `--timeout MS`, `--port N` for a URL without one, `--sys`
 for AUTH_SYS, `--print` to list every path on `walk`, and `-v` for one line per
 session event.
 
+`zig build` builds ReleaseSafe unless told otherwise. A Debug build of the
+library aborts the process when a reply times out: Zig 0.17's threaded Io
+treats the `EAGAIN` from a socket receive timeout as a programmer bug and
+panics, where a release build returns `error.Unexpected`, which tender reads
+as its timeout.
+
 ## Tests
 
 `zig build test` runs the unit tests (XDR, bitmaps and attribute decoding,

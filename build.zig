@@ -2,7 +2,7 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe }); // a Debug build aborts on the socket timeout: the threaded Io treats EAGAIN as a bug
 
     // The module Zig programs import: `const tender = @import("tender");`
     const mod = b.addModule("tender", .{

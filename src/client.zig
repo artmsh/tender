@@ -210,6 +210,11 @@ pub const Client = struct {
     owner: []u8 = &.{},
     /// Whether `stream` holds an open socket, so a connection is never closed twice.
     stream_open: bool = false,
+    /// How many times this connection has died, and whether the last death was a reply that never came. A caller that
+    /// queued on the mutex while a timeout was running out fails at once instead of waiting its own timeout: six
+    /// requests against a server that stopped answering all fail together after one wait, not one after another.
+    deaths: std.atomic.Value(u64) = .init(0),
+    died_of_timeout: bool = false,
     stream: Io.net.Stream = undefined,
     reader: Io.net.Stream.Reader = undefined,
     writer: Io.net.Stream.Writer = undefined,
@@ -543,12 +548,28 @@ pub const Client = struct {
         }
     };
 
+    /// Takes the client's mutex for one call. A caller that queued while another call's timeout ran out gets that
+    /// timeout too, at once: the server is not answering, and a second wait in line would tell nobody anything new.
+    /// A caller that arrives after the death tries a new session.
+    fn enter(c: *Client) !void {
+        const seen = c.deaths.load(.acquire);
+        c.mutex.lockUncancelable(c.io);
+        if (c.dead and c.died_of_timeout and c.deaths.load(.acquire) != seen) {
+            c.mutex.unlock(c.io);
+            return error.Timeout;
+        }
+    }
+
     /// A read that failed. The socket's receive timeout comes back from the threaded Io as an unexpected EAGAIN, so it is recognised by the clock: a read that failed after the timeout had run is error.Timeout, which no call retries, because the server is there and not answering and a second wait would only double the first. Anything else is the connection gone, retried once on a new session. Either way this connection is finished.
     fn readFailed(c: *Client, e: anyerror, since: Io.Clock.Timestamp) anyerror {
         c.dead = true;
         const waited = since.durationTo(Io.Clock.Timestamp.now(c.io, .awake)).raw.toMilliseconds();
-        const timed_out = c.opts.timeout_ms > 0 and waited + 100 >= @as(i64, c.opts.timeout_ms);
-        if (c.reader.err) |under| if (under == error.ConnectionTimedOut) return error.Timeout;
+        var timed_out = c.opts.timeout_ms > 0 and waited + 100 >= @as(i64, c.opts.timeout_ms);
+        if (c.reader.err) |under| if (under == error.ConnectionTimedOut) {
+            timed_out = true;
+        };
+        c.died_of_timeout = timed_out;
+        _ = c.deaths.fetchAdd(1, .release);
         return if (timed_out) error.Timeout else switch (e) {
             error.OutOfMemory => e,
             else => error.ConnectionLost,
@@ -641,7 +662,7 @@ pub const Client = struct {
 
     /// PUTROOTFH or PUTFH base, a LOOKUP per path component, GETFH, in one compound.
     pub fn lookup(c: *Client, base: ?Fh, path: []const u8) !Fh {
-        c.mutex.lockUncancelable(c.io);
+        try c.enter();
         defer c.mutex.unlock(c.io);
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
@@ -685,7 +706,7 @@ pub const Client = struct {
 
     /// GETATTR of fh for the given attribute numbers (all_attrs by default).
     pub fn getattr(c: *Client, fh: Fh, which: ?[]const u32) !Attrs {
-        c.mutex.lockUncancelable(c.io);
+        try c.enter();
         defer c.mutex.unlock(c.io);
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
@@ -800,7 +821,7 @@ pub const Client = struct {
     /// listMany with the error of each directory in errs[i] (null when it was listed). Fails only when the batch itself could not run.
     pub fn listManyWithErrors(c: *Client, gpa: std.mem.Allocator, dirs: []const Fh, out: [][]Entry, errs: []?anyerror) !void {
         std.debug.assert(dirs.len == out.len and dirs.len == errs.len);
-        c.mutex.lockUncancelable(c.io);
+        try c.enter();
         defer c.mutex.unlock(c.io);
         var job: ListJob = .{ .c = c, .gpa = gpa, .dirs = dirs, .lists = try gpa.alloc(std.ArrayList(Entry), dirs.len), .errs = errs };
         defer gpa.free(job.lists);
@@ -891,7 +912,7 @@ pub const Client = struct {
     /// Reads several files of one directory with every READ in flight at once: PUTFH, LOOKUP, (GETATTR size), READ per megabyte. sizes[i] may be null when unknown. out[i].bytes is the file, or null with out[i].err set.
     pub fn readMany(c: *Client, gpa: std.mem.Allocator, dir: Fh, names: []const []const u8, sizes: []const ?u64, out: []ReadResult) !void {
         std.debug.assert(names.len == sizes.len and names.len == out.len);
-        c.mutex.lockUncancelable(c.io);
+        try c.enter();
         defer c.mutex.unlock(c.io);
         var job: ReadJob = .{ .c = c, .gpa = gpa, .dir = dir, .names = names, .known = try gpa.dupe(?u64, sizes), .bufs = try gpa.alloc(?[]u8, names.len), .errs = try gpa.alloc(?anyerror, names.len) };
         defer gpa.free(job.known);
@@ -926,7 +947,7 @@ pub const Client = struct {
 
     /// Up to `len` bytes of fh at offset, in one READ, and whether that reached the end.
     pub fn readRange(c: *Client, gpa: std.mem.Allocator, fh: Fh, offset: u64, len: u32, eof: ?*bool) ![]u8 {
-        c.mutex.lockUncancelable(c.io);
+        try c.enter();
         defer c.mutex.unlock(c.io);
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {

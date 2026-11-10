@@ -9,6 +9,8 @@ const Io = std.Io;
 const xdr = @import("xdr.zig");
 
 pub const fh_size = 128; // NFS4_FHSIZE
+/// NFS4_OPAQUE_LIMIT (RFC 8881 §2.4): the most an opaque such as EXCHANGE_ID's co_ownerid may hold.
+pub const opaque_limit = 1024;
 
 /// A filehandle: up to 128 opaque bytes that name a file or directory on the server.
 pub const Fh = struct {
@@ -130,7 +132,9 @@ pub const Auth = union(enum) {
 };
 
 pub const Options = struct {
-    /// The EXCHANGE_ID owner and the tag on every compound, which the server shows in its log.
+    /// A name for the client: the tag on every compound, sent as it is, which the server shows in its log. It is not the
+    /// client's identity to the server: EXCHANGE_ID sends the owner plus a suffix drawn for each Client (`identity`), so
+    /// clients that share a name, in one process, in several, or on several machines, do not end each other's sessions.
     owner: []const u8 = "tender",
     auth: Auth = .none,
     /// 1 for NFSv4.1, 2 for NFSv4.2. Nothing this client sends differs between them.
@@ -142,10 +146,41 @@ pub const Options = struct {
     /// A reply that does not come within this many milliseconds fails the call and the connection; 0 waits forever.
     timeout_ms: u32 = 10_000,
     /// Send RECLAIM_COMPLETE after CREATE_SESSION. A client that never OPENs or LOCKs does not owe one (§18.51), and some servers write a record to disk when they get it.
+    /// Every Client has an identity of its own, so a server that keeps such a record per client (barge#6) keeps one for every
+    /// connection ever made, none of which will come back to reclaim anything: leave this off unless the server demands it.
     reclaim_complete: bool = false,
     /// Print one line per session event to stderr.
     log: bool = false,
 };
+
+/// How many identities this process has drawn without a random source, so that two Clients made in one clock tick
+/// still differ. u32: 32-bit ARM has no 64-bit atomics, and two draws only need different counts, so wrapping is fine.
+var fallback_draws: std.atomic.Value(u32) = .init(0);
+
+/// 64 bits for a Client's identity that no other Client, in this process or elsewhere, should draw. They come from the
+/// operating system through the Io (arc4random, getrandom or /dev/urandom, with or without libc, Linux armv7 included);
+/// where it has none to give, such as an Io without entropy, from both clocks, a count of draws and `salt`, mixed.
+fn identitySuffix(io: Io, salt: usize) u64 {
+    var suffix: u64 = undefined;
+    io.randomSecure(std.mem.asBytes(&suffix)) catch {
+        const parts: [4]u64 = .{
+            @bitCast(@as(i64, @truncate(Io.Clock.Timestamp.now(io, .real).raw.toNanoseconds()))),
+            @bitCast(@as(i64, @truncate(Io.Clock.Timestamp.now(io, .awake).raw.toNanoseconds()))),
+            fallback_draws.fetchAdd(1, .monotonic),
+            salt,
+        };
+        suffix = std.hash.Wyhash.hash(0, std.mem.asBytes(&parts));
+    };
+    return suffix;
+}
+
+/// A co_ownerid: `<owner>/<suffix in 16 hex digits>`, the owner cut short where the whole would pass opaque_limit.
+/// The cut may split a UTF-8 sequence; co_ownerid is opaque, and the tag keeps the owner whole.
+fn formatIdentity(buf: *[opaque_limit]u8, owner: []const u8, suffix: u64) []u8 {
+    const tail = "/".len + 16;
+    const name = owner[0..@min(owner.len, opaque_limit - tail)];
+    return std.fmt.bufPrint(buf, "{s}/{x:0>16}", .{ name, suffix }) catch unreachable;
+}
 
 pub const Error = error{
     ShortReply,
@@ -206,8 +241,13 @@ pub const Client = struct {
     opts: Options,
     addr: Io.net.IpAddress,
     host: []u8,
-    /// Our copy of opts.owner: a caller may free theirs after connect (babashka.ffi does).
+    /// Our copy of opts.owner, the compound tag: a caller may free theirs after connect (babashka.ffi does).
     owner: []u8 = &.{},
+    /// The EXCHANGE_ID co_ownerid, `<owner>/<16 hex digits>`, drawn once in connect and kept for the life of the Client.
+    /// The verifier changes with every open, so a reopen is this client restarting and replaces its own dead session
+    /// (RFC 8881 §18.35.4 case 5); no other client, in this process or another, has the same identity to end it with.
+    identity_buf: [opaque_limit]u8 = undefined,
+    identity_len: u16 = 0,
     /// Whether `stream` holds an open socket, so a connection is never closed twice.
     stream_open: bool = false,
     /// How many times this connection has died, and whether the last death was a reply that never came. A caller that
@@ -241,7 +281,9 @@ pub const Client = struct {
     const anonymous: [16]u8 = @splat(0);
     const header_room: u32 = 4096;
 
-    /// Connect and make a session: EXCHANGE_ID, CREATE_SESSION, and a GETATTR of the root for lease_time.
+    /// Connect and make a session: EXCHANGE_ID, CREATE_SESSION, and a GETATTR of the root for lease_time. A session lost
+    /// during this handshake is not tried again: no other client has this one's identity, so only the server can have
+    /// dropped it, and a caller is better told so than made to wait a second handshake.
     pub fn connect(io: Io, gpa: std.mem.Allocator, host: []const u8, port: u16, opts: Options) !*Client {
         const c = try gpa.create(Client);
         errdefer gpa.destroy(c);
@@ -257,10 +299,16 @@ pub const Client = struct {
         errdefer gpa.free(c.host);
         errdefer gpa.free(c.owner);
         c.opts.owner = c.owner;
+        c.identity_len = @intCast(formatIdentity(&c.identity_buf, c.owner, identitySuffix(io, @intFromPtr(c))).len);
         c.seqids = try gpa.alloc(u32, opts.slots);
         errdefer gpa.free(c.seqids);
         try c.open();
         return c;
+    }
+
+    /// The co_ownerid this Client sends in EXCHANGE_ID, `<owner>/<16 hex digits>`.
+    pub fn identity(c: *const Client) []const u8 {
+        return c.identity_buf[0..c.identity_len];
     }
 
     fn log(c: *Client, comptime fmt: []const u8, args: anytype) void {
@@ -282,11 +330,12 @@ pub const Client = struct {
         c.dead = false;
         if (c.opts.timeout_ms > 0) c.setTimeout(c.opts.timeout_ms);
 
-        // EXCHANGE_ID: who we are. A fresh verifier each run says this is a new instance, not a reboot of the last.
+        // EXCHANGE_ID: who we are. The identity is this Client's for its life and the verifier is new on every open, so
+        // after a lost connection the server sees this client restarting and lets its old session go (§18.35.4 case 5).
         var req = try c.begin(null);
         try req.op(.exchange_id);
         try req.w.hyper(@bitCast(@as(i64, @truncate(Io.Clock.Timestamp.now(io, .real).raw.toNanoseconds()))));
-        try req.w.bytes(c.opts.owner);
+        try req.w.bytes(c.identity());
         try req.w.word(0); // flags
         try req.w.word(0); // SP4_NONE
         try req.w.word(0); // no implementation id
@@ -357,7 +406,7 @@ pub const Client = struct {
         try rep4.next(c, .getattr);
         const a = try readAttrs(&rep4.r);
         if (a.lease_time > 0) c.lease = a.lease_time;
-        c.log("session with {s}:{d}, {d} slots, {d}-byte replies, {d} s lease", .{ c.host, c.addr.getPort(), c.slots, c.max_response, c.lease });
+        c.log("session with {s}:{d} as {s}, {d} slots, {d}-byte replies, {d} s lease", .{ c.host, c.addr.getPort(), c.identity(), c.slots, c.max_response, c.lease });
     }
 
     fn setTimeout(c: *Client, ms: u32) void {
@@ -1244,6 +1293,23 @@ test "a directory that fails after some of its entries arrived is empty, and the
     try std.testing.expectEqual(@as(usize, 1), out[1].len);
     try std.testing.expectEqualStrings("whole", out[1][0].name);
     try std.testing.expect(!t.c.dead);
+}
+
+test "an identity is the owner and 16 hex digits, cut to NFS4_OPAQUE_LIMIT" {
+    var buf: [opaque_limit]u8 = undefined;
+    try std.testing.expectEqualStrings("vitrine/00000000deadbeef", formatIdentity(&buf, "vitrine", 0xdeadbeef));
+    try std.testing.expectEqualStrings("/ffffffffffffffff", formatIdentity(&buf, "", std.math.maxInt(u64)));
+    const long: [2000]u8 = @splat('x');
+    const id = formatIdentity(&buf, &long, 1);
+    try std.testing.expectEqual(@as(usize, opaque_limit), id.len);
+    try std.testing.expectStringStartsWith(id, "xxxxxxxx");
+    try std.testing.expectStringEndsWith(id, "x/0000000000000001");
+}
+
+test "identities drawn one after another differ, with a random source and without" {
+    try std.testing.expect(identitySuffix(std.testing.io, 0) != identitySuffix(std.testing.io, 0));
+    // Io.failing has no entropy and no clock, so only the count of draws can tell these two apart.
+    try std.testing.expect(identitySuffix(Io.failing, 0) != identitySuffix(Io.failing, 0));
 }
 
 test "status names" {

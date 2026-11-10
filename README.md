@@ -68,11 +68,12 @@ or the session lost again on the new session, a caller queued behind a timeout)
 fails every directory in it the same way, so a walk can count each one as unread;
 `listMany` returns the first such error, `listManyWithErrors` only `OutOfMemory`.
 
-`Options`: `owner` (the compound tag the server logs; the EXCHANGE_ID identity
-is the owner plus 64 bits drawn per `Client` and kept across its reconnects, so
-clients may share an owner), `identity` (a fixed EXCHANGE_ID identity instead,
-for a program that runs as one instance under a name it keeps, below), `auth`
-(`.none` or `.sys`; `Auth.current()` fills uid, gid and host name), `minor`,
+`Options`: `owner` (the compound tag the server logs, and the first part of the
+EXCHANGE_ID identity, so clients may share an owner), `identity` (`.auto` by
+default, `.drawn`, or `.fixed` with a string, below), `lock_dir` (where an
+automatic identity keeps its host id and slot locks, when the environment
+should not decide, or cannot be read because the program does not link libc),
+`auth` (`.none` or `.sys`; `Auth.current()` fills uid, gid and host name), `minor`,
 `slots` (64), `chunk` (1 MiB per READ, less when the server grants a smaller
 reply; the reply size asked for is `chunk + 4096`), `timeout_ms` (10 s; a TCP
 connect or a reply that does not come in time fails the call and the
@@ -108,16 +109,33 @@ fragment of glance's `main.zig` (it uses glance's `std`, `Io` and `FileBytes`),
 so this repository does not build it. cine can start from the same shape.
 
 A process that wants several connections, so that calls do not queue on one
-client's mutex, opens several clients, under one owner or several: each draws
-its own identity, so they do not end each other's sessions, and neither do
-processes or TVs that share an owner. A drawn identity is never sent again,
-though, so a process that ends without `close` (killed, crashed) leaves its
-client record on the server until the lease runs out, and barge before
-`c3bdaf4` keeps 8. A program that runs as one instance under names it keeps,
-such as vitrine Part 3's six connections `vitrine-0` to `vitrine-5`, passes
-those names as `identity`, so that its next run is the same clients restarting
-and takes over their records (RFC 8881 §18.35.4). Two live clients with one
-fixed identity end each other's sessions with `NFS4ERR_BADSESSION`.
+client's mutex, opens several clients, under one owner or several. EXCHANGE_ID's
+`co_ownerid` is a client's identity to the server (RFC 8881 §18.35): two live
+clients with one identity end each other's sessions with `NFS4ERR_BADSESSION`,
+and a client that ends without `close` (killed, crashed) leaves its record on
+the server until the lease runs out, unless the next EXCHANGE_ID with that
+identity takes it over; barge before `c3bdaf4` keeps 8 records. The default
+identity is automatic, `<owner>/<host id>/<slot>`, so that it is both unique
+among live clients and the same after a restart. The host id is 16 hex digits
+written once to `host-id` in a lock directory, so that machines whose host
+names collide, such as two TVs, still differ; the slot is the lowest n whose
+lock file `<owner>.<n>.lock` there the client can lock with `flock`, and it
+holds that lock until `close`, across reconnects. Clients of one owner on one
+machine therefore get slots 0, 1, 2 and so on, and since the operating system
+drops the locks of a process that dies, its next run takes the same slots back
+in the same order and replaces its own records instead of adding to them. The
+lock directory is `lock_dir`, else `$TENDER_LOCK_DIR`, else
+`$XDG_RUNTIME_DIR/tender`, else `$TMPDIR/tender-<uid>`, else
+`/tmp/tender-<uid>`, made with mode 0700: a runtime directory, because the
+identity only has to outlive a process within one boot and records from before
+a reboot expire with their lease. The first of these that is set is used, and
+if it cannot be (missing permissions, a file in the way, a directory others
+may write to, no locks on that file system, no libc to read the environment
+with, all 1,024 slots taken), the client draws `<owner>/<16 random hex
+digits>` instead and `log` says why. `.drawn` asks for that from the start;
+`.fixed` sends a string as it is, for a client that names itself and keeps
+that name to one live client. `identity()` returns what was sent, and `-v`
+prints it.
 
 ## From C, Babashka, and anything with an FFI
 
@@ -134,8 +152,10 @@ tender_read(c, &root, tender_entry_name(entries, 0), tender_entry_size(entries, 
 tender_free(bytes, len); tender_free_entries(entries, n); tender_close(c);
 ```
 
-`tender_connect_as` takes a fixed identity after the owner (NULL draws one, as
-`tender_connect` does). `tender_listmany` sets a code per directory, and when the
+`tender_connect` makes the automatic identity, with the lock directory from the
+environment; `tender_connect_as` takes a fixed one after the owner (NULL makes
+the automatic one), and `tender_identity` returns the one sent.
+`tender_listmany` sets a code per directory, and when the
 batch fails as a whole it puts that code in every one, so the codes alone say
 which directories were listed.
 
@@ -146,7 +166,7 @@ the two are alike but not interchangeable:
 
 ```clojure
 (require '[tender :as nfs])
-(def c (nfs/connect "nfs://192.168.88.22:20490/" {:owner "vitrine" :timeout 10000}))   ; :identity "vitrine-0" for a fixed one
+(def c (nfs/connect "nfs://192.168.88.22:20490/" {:owner "vitrine" :timeout 10000}))   ; (:identity c) "vitrine/<host id>/0"
 (nfs/list-dir c (nfs/root c))       ; [{:name :type :size :mtime :fileid :fh :error} …]
 (nfs/read-file c "2013-01 Lisbon/IMG_0001.JPG")   ; bytes, or nil when there is no such file
 (nfs/walk c)                        ; every file below the root, a level at a time, dot names skipped;
@@ -167,7 +187,8 @@ tender cat  nfs://host:port/path > out  the file
 tender walk nfs://host:port/path        every directory below the path, all of a level at once, and counts
 ```
 
-With `--owner NAME`, `--identity ID` for a fixed identity, `--timeout MS`,
+With `--owner NAME`, `--identity ID` for a fixed identity (`--identity drawn`
+for a drawn one), `--timeout MS`,
 `--port N` for a URL without one, `--sys` for AUTH_SYS, `--print` to list every
 path on `walk`, and `-v` for one line per session event, among them the identity
 and a connect that ran out of time. `walk` counts each directory it could not
@@ -182,7 +203,9 @@ as its timeout.
 ## Tests
 
 `zig build test` runs the unit tests: XDR, bitmaps and attribute decoding, URLs
-and identities; the failure paths a loopback socket with replies written in
+and identities, among them the slots two clients in one process take, the host
+id written once and read back, and the fallback from a lock directory that
+cannot be used; the failure paths a loopback socket with replies written in
 advance can stand in for (a batch that breaks, a half-listed directory, the C
 codes of a failed batch, a handshake refused after EXCHANGE_ID, READs skipped
 past a reported end); whole-file reads against a fake server that caps,

@@ -3,7 +3,13 @@
     .version = "0.1.0",
     .fingerprint = 0x42057a771126efa6, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.0",
-    .dependencies = .{},
+    .dependencies = .{
+        // The NFSv4 numbers tender shares with barge, generated from the RFCs' XDR.
+        .keel = .{
+            .url = "git+https://github.com/artmsh/keel.git#bbe3e13bc0a6c51b3253a7771353c560217414de",
+            .hash = "keel-0.1.0-HgDh9bF2AACQNEOFPvp8daxTNz5WuEJsMgNy-wGU-p5S",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

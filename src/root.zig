@@ -15,6 +15,8 @@
 const client = @import("client.zig");
 
 pub const xdr = @import("xdr.zig");
+/// Every NFSv4.1/4.2 number, from keel; Op, Attr and Kind below are its Op, Attr and Ftype.
+pub const nfs4 = @import("keel").nfs4;
 pub const Client = client.Client;
 pub const Fh = client.Fh;
 pub const Op = client.Op;

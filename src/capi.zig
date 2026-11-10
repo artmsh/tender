@@ -286,10 +286,7 @@ export fn tender_last_status(c: *Client) u32 {
     return c.last_status;
 }
 export fn tender_status_name(status: u32) [*:0]const u8 {
-    return switch (status) {
-        inline 0, 1, 2, 5, 13, 17, 20, 21, 22, 28, 30, 63, 70, 10001, 10003, 10004, 10005, 10006, 10008, 10011, 10013, 10021, 10022, 10025, 10033, 10036, 10037, 10052, 10053, 10078 => |s| comptime (tender.statusName(s) ++ ""),
-        else => "nfs error",
-    };
+    return tender.statusName(status);
 }
 export fn tender_slots(c: *Client) u32 {
     return c.slots;

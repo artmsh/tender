@@ -232,12 +232,12 @@ vitrine Part 3.
 
 [barge](https://github.com/artmsh/barge) (`~/projects/barge`) is the reference implementation of the server side,
 and the server tender is tested against: `scripts/smoke.sh` runs a local barge, and the NAS serves barge on
-2049. Its `src/nfs/protocol.zig` is the reference for operation, status and flag numbers, its
-`src/nfs/attributes.zig` encodes the fattr4 that `readAttrs` decodes, and its log (one line per operation)
-shows what each compound asked for and got. tender and barge each carry their own copy of XDR, ONC RPC and
-the NFSv4 numbers; barge's [docs/shared-core.md](https://github.com/artmsh/barge/blob/main/docs/shared-core.md)
-proposes moving them into one shared module, and lists the status names tender has wrong today
-(10008 is DELAY, 10036 BADXDR, 10037 LOCKS_HELD).
+2049. Its `src/nfs/attributes.zig` encodes the fattr4 that `readAttrs` decodes, and its log (one line per operation)
+shows what each compound asked for and got. Both take the NFSv4 numbers (operations, statuses, attributes,
+file types) from [keel](https://github.com/artmsh/keel), generated from the RFCs' XDR. That fixed three status names
+tender had wrong: 10008 is DELAY, 10036 BADXDR and 10037 LOCKS_HELD. XDR and ONC RPC are still a copy on
+each side; barge's [docs/shared-core.md](https://github.com/artmsh/barge/blob/main/docs/shared-core.md) lays
+out moving them too.
 
 ## Protocol references
 

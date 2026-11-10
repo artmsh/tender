@@ -5,11 +5,16 @@ pub fn build(b: *std.Build) void {
     // ReleaseSafe unless -Doptimize says otherwise: a Debug build aborts on the socket timeout, which the threaded Io treats as a bug (EAGAIN).
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Prioritize performance, safety, or binary size (default safe)") orelse .safe;
 
+    // keel: the NFSv4 numbers (operations, statuses, attributes, file types), shared with barge.
+    const keel = b.dependency("keel", .{ .target = target, .optimize = optimize }).module("keel");
+    const keel_import: []const std.Build.Module.Import = &.{.{ .name = "keel", .module = keel }};
+
     // The module Zig programs import: `const tender = @import("tender");`
     const mod = b.addModule("tender", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = keel_import,
     });
 
     // libtender: the C ABI, for babashka.ffi and other FFI users. Links libc for c_allocator and AUTH_SYS.
@@ -22,6 +27,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .imports = keel_import,
         }),
     });
     b.installArtifact(lib);
@@ -49,12 +55,14 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = keel_import,
     }) });
     const capi_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/capi.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = keel_import,
     }) });
     const test_step = b.step("test", "Run the unit tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);

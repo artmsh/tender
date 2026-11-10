@@ -109,14 +109,14 @@ fn run(io: std.Io, gpa: std.mem.Allocator, c: *tender.Client, command: []const u
             }
         }.lt);
         for (entries) |e| {
-            try w.print("{s:<5} {d:>12} {d} {s}{s}\n", .{ @tagName(e.attrs.kind), e.attrs.size, e.attrs.mtime_ms, e.name, if (e.attrs.rdattr_error != 0) " (rdattr_error)" else "" });
+            try w.print("{s:<5} {d:>12} {d} {s}{s}\n", .{ kindName(e.attrs.kind), e.attrs.size, e.attrs.mtime_ms, e.name, if (e.attrs.rdattr_error != 0) " (rdattr_error)" else "" });
         }
         const t2 = std.Io.Clock.Timestamp.now(io, .awake);
         std.debug.print("{d} entries; session {d} ms, listing {d} ms; {d} slots, {d}-byte replies\n", .{ entries.len, ms(t0, t1), ms(t1, t2), c.slots, c.max_response });
     } else if (std.mem.eql(u8, command, "stat")) {
         const fh = try c.lookup(null, url.path);
         const a = try c.getattr(fh, null);
-        try w.print("kind {s}\nsize {d}\nmtime_ms {d}\nctime_ms {d}\natime_ms {d}\nfileid {d}\nmode {o}\nnumlinks {d}\nchange {d}\nfh {x}\n", .{ @tagName(a.kind), a.size, a.mtime_ms, a.ctime_ms, a.atime_ms, a.fileid, a.mode, a.numlinks, a.change, fh.slice() });
+        try w.print("kind {s}\nsize {d}\nmtime_ms {d}\nctime_ms {d}\natime_ms {d}\nfileid {d}\nmode {o}\nnumlinks {d}\nchange {d}\nfh {x}\n", .{ kindName(a.kind), a.size, a.mtime_ms, a.ctime_ms, a.atime_ms, a.fileid, a.mode, a.numlinks, a.change, fh.slice() });
     } else if (std.mem.eql(u8, command, "cat")) {
         const bytes = try c.readPath(gpa, url.path);
         defer gpa.free(bytes);
@@ -188,4 +188,9 @@ fn join(gpa: std.mem.Allocator, a: []const u8, b: []const u8) ![]u8 {
 
 fn ms(from: std.Io.Clock.Timestamp, to: std.Io.Clock.Timestamp) i64 {
     return from.durationTo(to).raw.toMilliseconds();
+}
+
+/// The RFC name of a file type, or "unknown" for 0 (none sent) and numbers no RFC names.
+fn kindName(k: tender.Kind) []const u8 {
+    return std.enums.tagName(tender.Kind, k) orelse "unknown";
 }

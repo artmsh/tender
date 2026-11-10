@@ -7,10 +7,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const xdr = @import("xdr.zig");
+const nfs4 = @import("keel").nfs4;
 
-pub const fh_size = 128; // NFS4_FHSIZE
+pub const fh_size = nfs4.nfs4_fhsize;
 /// NFS4_OPAQUE_LIMIT (RFC 8881 §2.4): the most an opaque such as EXCHANGE_ID's co_ownerid may hold.
-pub const opaque_limit = 1024;
+pub const opaque_limit = nfs4.nfs4_opaque_limit;
 
 /// A filehandle: up to 128 opaque bytes that name a file or directory on the server.
 pub const Fh = struct {
@@ -31,59 +32,18 @@ pub const Fh = struct {
     }
 };
 
-/// The operations this client sends, by their RFC 8881 §16.2 numbers.
-pub const Op = enum(u32) {
-    access = 3,
-    getattr = 9,
-    getfh = 10,
-    lookup = 15,
-    putfh = 22,
-    putrootfh = 24,
-    read = 25,
-    readdir = 26,
-    exchange_id = 42,
-    create_session = 43,
-    destroy_session = 44,
-    sequence = 53,
-    destroy_clientid = 57,
-    reclaim_complete = 58,
-    _,
-};
+/// NFSv4.1 and 4.2 operations (keel); this client sends 14 of them.
+pub const Op = nfs4.Op;
 
-/// Attribute numbers, RFC 8881 §5.6 to §5.8.
-pub const Attr = struct {
-    pub const supported_attrs = 0;
-    pub const kind = 1;
-    pub const change = 3;
-    pub const size = 4;
-    pub const lease_time = 10;
-    pub const rdattr_error = 11;
-    pub const filehandle = 19;
-    pub const fileid = 20;
-    pub const mode = 33;
-    pub const numlinks = 35;
-    pub const time_access = 47;
-    pub const time_metadata = 52;
-    pub const time_modify = 53;
-};
+/// Attribute numbers, the bits of a bitmap4 (keel). `Attr.type` is the file type.
+pub const Attr = nfs4.Attr;
 
-pub const Kind = enum(u32) {
-    unknown = 0,
-    reg = 1,
-    dir = 2,
-    blk = 3,
-    chr = 4,
-    lnk = 5,
-    sock = 6,
-    fifo = 7,
-    attrdir = 8,
-    named_attr = 9,
-    _,
-};
+/// nfs_ftype4 (keel). No type is 0, which is what `Attrs.kind` holds when the server sent none.
+pub const Kind = nfs4.Ftype;
 
 /// The attributes this client knows how to decode. Absent ones stay at their zero value.
 pub const Attrs = struct {
-    kind: Kind = .unknown,
+    kind: Kind = @fromBackingInt(0),
     change: u64 = 0,
     size: u64 = 0,
     lease_time: u32 = 0,
@@ -439,40 +399,9 @@ pub const Error = error{
     Timeout,
 } || std.mem.Allocator.Error;
 
-pub fn statusName(status: u32) []const u8 {
-    return switch (status) {
-        0 => "ok",
-        1 => "perm",
-        2 => "noent",
-        5 => "io",
-        13 => "access",
-        17 => "exist",
-        20 => "notdir",
-        21 => "isdir",
-        22 => "inval",
-        28 => "nospc",
-        30 => "rofs",
-        63 => "nametoolong",
-        70 => "stale",
-        10001 => "badhandle",
-        10003 => "bad_cookie",
-        10004 => "notsupp",
-        10005 => "toosmall",
-        10006 => "serverfault",
-        10008 => "badtype",
-        10011 => "expired",
-        10013 => "grace",
-        10021 => "minor_vers_mismatch",
-        10022 => "stale_clientid",
-        10025 => "bad_stateid",
-        10033 => "no_grace",
-        10036 => "req_too_big",
-        10037 => "rep_too_big",
-        10052 => "badsession",
-        10053 => "badslot",
-        10078 => "deadsession",
-        else => "nfs error",
-    };
+/// The RFC name of a status in lower case ("noent", "delay"), or "nfs error" for a number no RFC defines.
+pub fn statusName(status: u32) [:0]const u8 {
+    return nfs4.statusName(status) orelse "nfs error";
 }
 
 pub const Client = struct {
@@ -1031,7 +960,7 @@ pub const Client = struct {
                     const m = try vals.word();
                     _ = try vals.fixed(m * 4);
                 },
-                Attr.kind => a.kind = @enumFromInt(try vals.word()),
+                Attr.type => a.kind = @enumFromInt(try vals.word()),
                 Attr.change => a.change = try vals.hyper(),
                 Attr.size => a.size = try vals.hyper(),
                 Attr.lease_time => a.lease_time = try vals.word(),
@@ -1104,7 +1033,7 @@ pub const Client = struct {
         return Fh.from(try rep.r.bytes());
     }
 
-    pub const all_attrs: []const u32 = &.{ Attr.kind, Attr.change, Attr.size, Attr.fileid, Attr.mode, Attr.numlinks, Attr.time_access, Attr.time_metadata, Attr.time_modify };
+    pub const all_attrs: []const u32 = &.{ Attr.type, Attr.change, Attr.size, Attr.fileid, Attr.mode, Attr.numlinks, Attr.time_access, Attr.time_metadata, Attr.time_modify };
 
     /// GETATTR of fh for the given attribute numbers (all_attrs by default).
     pub fn getattr(c: *Client, fh: Fh, which: ?[]const u32) !Attrs {
@@ -1139,7 +1068,7 @@ pub const Client = struct {
         return readAttrs(&rep.r);
     }
 
-    pub const dir_attrs: []const u32 = &.{ Attr.kind, Attr.size, Attr.rdattr_error, Attr.filehandle, Attr.fileid, Attr.time_modify };
+    pub const dir_attrs: []const u32 = &.{ Attr.type, Attr.size, Attr.rdattr_error, Attr.filehandle, Attr.fileid, Attr.time_modify };
 
     /// Every entry of one directory. As many READDIRs as it takes, each asking for a reply as large as the session allows.
     pub fn listDir(c: *Client, gpa: std.mem.Allocator, dir: Fh) ![]Entry {
@@ -1669,7 +1598,7 @@ test "a fattr4 with type, size and mtime decodes in attribute order" {
     var w: xdr.Writer = .{ .gpa = std.testing.allocator };
     defer w.deinit();
     try w.word(2); // two bitmap words
-    try w.word((1 << Attr.kind) | (1 << Attr.size));
+    try w.word((1 << Attr.type) | (1 << Attr.size));
     try w.word(1 << (Attr.time_modify - 32));
     var vals: xdr.Writer = .{ .gpa = std.testing.allocator };
     defer vals.deinit();
@@ -2196,6 +2125,14 @@ test "READDIR and READ ask for something sane whatever reply size the server gra
 test "status names" {
     try std.testing.expectEqualStrings("noent", statusName(2));
     try std.testing.expectEqualStrings("no_grace", statusName(10033));
+    // the three tender named wrong before keel
+    try std.testing.expectEqualStrings("delay", statusName(10008));
+    try std.testing.expectEqualStrings("badxdr", statusName(10036));
+    try std.testing.expectEqualStrings("locks_held", statusName(10037));
+    try std.testing.expectEqualStrings("badtype", statusName(10007));
+    try std.testing.expectEqualStrings("req_too_big", statusName(10065));
+    try std.testing.expectEqualStrings("rep_too_big", statusName(10066));
+    try std.testing.expectEqualStrings("nfs error", statusName(12345));
 }
 
 /// A client with no connection yet, for the tests of the connect. 192.0.2.1 is TEST-NET-1 (RFC 5737), which no host

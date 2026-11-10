@@ -89,6 +89,10 @@
   returns carries the :identity sent."
   ([url] (connect url {}))
   ([url {:keys [timeout owner identity keep-alive? auth-sys? port] :or {timeout 10000 owner "tender" keep-alive? false auth-sys? false port 2049}}]
+   (when-not (or (nil? identity) (string? identity))
+     ;; libtender has no entry for a drawn identity, and anything but a string would reach C as garbage.
+     (throw (ex-info (str ":identity is a fixed identity, a string; without it the identity is automatic, got " (pr-str identity))
+                     {:identity identity})))
    (let [{:keys [host] p :port path :path} (parse url port)
          ka  (if keep-alive? 1 0)
          sys (if auth-sys? 1 0)

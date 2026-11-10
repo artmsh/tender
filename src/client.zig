@@ -970,6 +970,12 @@ pub const Client = struct {
         fn failed(j: *ListJob, i: usize, err: anyerror) void {
             j.errs[j.pieces.items[i].dir] = err;
         }
+        /// Every READDIR is sent: a directory's next one is planned only from the reply before it.
+        fn needless(j: *ListJob, i: usize) bool {
+            _ = j;
+            _ = i;
+            return false;
+        }
     };
 
     /// Lists several directories with every READDIR in flight at once, as many as there are slots. out[i] gets dirs[i]'s entries; a directory that could not be listed gets an empty list, and the first such error is returned after the rest are done. When the batch fails as a whole (no reply within timeout_ms, the connection or the session lost again on the new session), every directory has failed with that error. Whatever it returns, out is written, and the caller owns and frees every out[i].
@@ -1326,26 +1332,29 @@ pub const Client = struct {
 
     /// The batch engine: fill the slots with compounds, drain the replies in whatever order they come, repeat until every piece is done. A lost session is made again once and the whole job rerun.
     fn runBatch(c: *Client, gpa: std.mem.Allocator, comptime Job: type, job: *Job) !void {
-        var xids: std.ArrayList(u32) = .empty;
-        defer xids.deinit(gpa);
+        // The compounds of this round: whose reply is which piece. A piece the job finds needless is not sent, so the
+        // pieces sent are not the pieces planned, and each xid keeps its piece's index.
+        const Sent = struct { xid: u32, piece: usize };
+        var sent: std.ArrayList(Sent) = .empty;
+        defer sent.deinit(gpa);
         var attempt: u32 = 0;
         retry: while (true) : (attempt += 1) {
             if (c.dead) try c.reopen();
             try job.reset();
-            xids.clearRetainingCapacity();
             var next: usize = 0;
             var in_flight: u32 = 0;
             var done: usize = 0;
             var lost = false;
             while (done < job.count()) {
+                sent.clearRetainingCapacity(); // every round drains fully, so no reply of an earlier one is to come
                 while (next < job.count() and in_flight < c.slots) : (next += 1) {
-                    if (@hasDecl(Job, "needless") and job.needless(next)) {
+                    if (job.needless(next)) {
                         done += 1;
                         continue;
                     }
                     var req = try c.begin(in_flight); // slots 0..in_flight-1 are free this round: every round drains fully
                     try job.build(next, &req);
-                    try xids.append(gpa, req.xid);
+                    try sent.append(gpa, .{ .xid = req.xid, .piece = next });
                     c.send(&req) catch |err| {
                         if (attempt > 0) return err;
                         try c.reopen();
@@ -1360,8 +1369,8 @@ pub const Client = struct {
                         continue :retry;
                     };
                     defer gpa.free(rep.buf);
-                    const i = for (xids.items, 0..) |x, k| {
-                        if (x == rep.xid) break k;
+                    const i = for (sent.items) |x| {
+                        if (x.xid == rep.xid) break x.piece;
                     } else return error.UnexpectedOp;
                     job.take(i, &rep) catch |err| switch (err) {
                         error.SessionLost => lost = true,
@@ -1511,6 +1520,45 @@ const TestClient = struct {
     }
 };
 
+/// The reply to a READ of xid (PUTFH, LOOKUP, READ): `data` and the eof flag.
+fn readReply(w: *xdr.Writer, xid: u32, data: []const u8, eof: bool) !void {
+    var res: xdr.Writer = .{ .gpa = w.gpa };
+    defer res.deinit();
+    try res.word(@intFromEnum(Op.sequence));
+    try res.word(0);
+    try res.fixed(&@as([36]u8, @splat(0)));
+    for ([_]Op{ .putfh, .lookup }) |op| {
+        try res.word(@intFromEnum(op));
+        try res.word(0);
+    }
+    try res.word(@intFromEnum(Op.read));
+    try res.word(0);
+    try res.word(@intFromBool(eof));
+    try res.bytes(data);
+    try compoundReply(w, xid, 0, 4, res.list.items);
+}
+
+test "readMany sends no READ past an end a reply has reported, and takes each reply for the READ it answers" {
+    const gpa = std.testing.allocator;
+    var t = try TestClient.init(std.testing.io, gpa);
+    defer t.deinit();
+    t.c.opts.timeout_ms = 2000; // a READ that should have been skipped gets no reply: fail, do not hang
+    t.c.setTimeout(t.c.opts.timeout_ms);
+    // One slot and READs of 60 KiB (a 64 KiB grant). "a" is 10 bytes with a hint of 200 KiB: four READs planned, and
+    // the first reports the end, so the other three are not sent. "b" is the next READ sent, xid 102, though it is
+    // the fifth piece planned.
+    var w: xdr.Writer = .{ .gpa = gpa };
+    defer w.deinit();
+    try readReply(&w, 101, "0123456789", true);
+    try readReply(&w, 102, "bcd", true);
+    try t.reply(w.list.items);
+    var out: [2]ReadResult = undefined;
+    try t.c.readMany(gpa, try Fh.from("d"), &.{ "a", "b" }, &.{ 200 * 1024, 3 }, &out);
+    try expectResult(out[0], "0123456789");
+    try expectResult(out[1], "bcd");
+    try std.testing.expectEqual(@as(u32, 102), t.c.xid);
+}
+
 test "a batch that breaks fails every directory, and keeps nothing of one it had half listed" {
     const gpa = std.testing.allocator;
     var t = try TestClient.init(std.testing.io, gpa);
@@ -1588,11 +1636,12 @@ test "identities drawn one after another differ, with a random source and withou
     try std.testing.expect(try identitySuffix(Io.failing, 0) != try identitySuffix(Io.failing, 0));
 }
 
-/// One record: an RPC reply to a COMPOUND whose results are `results`, already encoded, with the compound's status.
-fn compoundReply(w: *xdr.Writer, status: u32, count: u32, results: []const u8) !void {
+/// One record: an RPC reply to the COMPOUND of xid, whose `count` results are `results`, already encoded, with the
+/// compound's status. The handshake reads its replies in order and does not look at their xids.
+fn compoundReply(w: *xdr.Writer, xid: u32, status: u32, count: u32, results: []const u8) !void {
     const start = w.list.items.len;
     try w.word(0); // record mark, patched below
-    try w.word(0); // xid: the handshake reads its replies in order
+    try w.word(xid);
     try w.word(1); // REPLY
     try w.word(0); // MSG_ACCEPTED
     try w.word(0); // verifier: AUTH_NONE, empty
@@ -1687,15 +1736,15 @@ test "a handshake refused after EXCHANGE_ID gives the client record back" {
     try res.word(0);
     try res.hyper(0x1122334455667788); // clientid
     try res.word(1); // sequenceid
-    try compoundReply(&w, 0, 1, res.list.items);
+    try compoundReply(&w, 0, 0, 1, res.list.items);
     res.list.clearRetainingCapacity();
     try res.word(@intFromEnum(Op.create_session));
     try res.word(10006); // SERVERFAULT
-    try compoundReply(&w, 10006, 1, res.list.items);
+    try compoundReply(&w, 0, 10006, 1, res.list.items);
     res.list.clearRetainingCapacity();
     try res.word(@intFromEnum(Op.destroy_clientid));
     try res.word(0);
-    try compoundReply(&w, 0, 1, res.list.items);
+    try compoundReply(&w, 0, 0, 1, res.list.items);
 
     var ops: std.ArrayList(u32) = .empty;
     defer ops.deinit(gpa);
@@ -1715,13 +1764,13 @@ test "a handshake refused after CREATE_SESSION gives the session and the client 
     try res.word(0);
     try res.hyper(0x1122334455667788);
     try res.word(1);
-    try compoundReply(&w, 0, 1, res.list.items);
+    try compoundReply(&w, 0, 0, 1, res.list.items);
     res.list.clearRetainingCapacity();
     try res.word(@intFromEnum(Op.create_session));
     try res.word(0);
     try res.fixed(&@as([16]u8, @splat(7))); // session
     for ([_]u32{ 1, 0, 0, 1 << 20, 1 << 20, 4096, 8, 1 }) |v| try res.word(v); // sequence, flags, headerpad, sizes, maxops, slots
-    try compoundReply(&w, 0, 1, res.list.items);
+    try compoundReply(&w, 0, 0, 1, res.list.items);
     res.list.clearRetainingCapacity();
     try res.word(@intFromEnum(Op.sequence));
     try res.word(0);
@@ -1730,12 +1779,12 @@ test "a handshake refused after CREATE_SESSION gives the session and the client 
     try res.word(0);
     try res.word(@intFromEnum(Op.getattr));
     try res.word(13); // ACCESS
-    try compoundReply(&w, 13, 3, res.list.items);
+    try compoundReply(&w, 0, 13, 3, res.list.items);
     for ([_]Op{ .destroy_session, .destroy_clientid }) |op| {
         res.list.clearRetainingCapacity();
         try res.word(@intFromEnum(op));
         try res.word(0);
-        try compoundReply(&w, 0, 1, res.list.items);
+        try compoundReply(&w, 0, 0, 1, res.list.items);
     }
 
     var ops: std.ArrayList(u32) = .empty;

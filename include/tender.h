@@ -44,6 +44,12 @@ typedef struct {
  * keep_alive != 0 starts a thread that renews the lease.
  * auth_sys != 0 sends AUTH_SYS with this process's uid and gid; 0 sends AUTH_NONE. */
 tender_client *tender_connect(const char *host, uint16_t port, const char *owner, uint32_t timeout_ms, int keep_alive, int auth_sys);
+/* tender_connect with a fixed EXCHANGE_ID identity (up to 1024 bytes), sent as it is in place of the owner and a drawn
+ * suffix; NULL draws one. For a program that runs as one instance under a name it keeps, such as one connection of a
+ * pool or one TV: a run after one that ended without tender_close is then that client restarting and replaces its
+ * record on the server, where a drawn identity leaves the old record until its lease runs out (barge before c3bdaf4
+ * keeps 8). Two live clients with one identity end each other's sessions, so it must name one connection on one machine. */
+tender_client *tender_connect_as(const char *host, uint16_t port, const char *owner, const char *identity, uint32_t timeout_ms, int keep_alive, int auth_sys);
 /* Why the last tender_connect in this process returned NULL: an error name such as "ConnectionRefused",
  * "Timeout" (no connection or no answer within timeout_ms), "ConnectionLost" (closed during the handshake) or "ParseFailed"
  * (a host that is not a numeric IPv4 or IPv6 address: there is no name lookup); "" when none has failed.
@@ -58,9 +64,11 @@ int tender_stat(tender_client *c, const tender_fh *fh, tender_entry *out); /* na
 int tender_listdir(tender_client *c, const tender_fh *dir, tender_entry **out, uint32_t *count);
 /* Lists several directories with every READDIR in flight at once. out[i]/counts[i] get dirs[i]'s entries and codes[i] 0;
  * a directory that could not be listed gets NULL, 0 and its code in codes[i]. Returns 0, or the first non-zero code.
- * When the call fails as a whole (no reply within timeout_ms -6, the connection -3 or the session -5 lost again on the
- * new session, no memory -4), every codes[i] gets that code and every out[i] is NULL, so the codes alone say which
- * directories were listed. Free each out[i] with tender_free_entries. */
+ * When the call fails as a whole, every codes[i] gets that one code and every out[i] is NULL, so the codes alone say
+ * which directories were listed: -6 no connection or no reply within timeout_ms, also for a caller queued behind such
+ * a call; -3 the connection lost again on the new session, or no new connection at all (refused); -5 the session lost
+ * again on the new one; -1 the new session refused (barge: NFS4ERR_RESOURCE once its client records are taken) or a
+ * reply tender could not match to a request; -4 no memory. Free each out[i] with tender_free_entries. */
 int tender_listmany(tender_client *c, const tender_fh *dirs, uint32_t n, tender_entry **out, uint32_t *counts, int *codes);
 void tender_free_entries(tender_entry *entries, uint32_t count);
 /* Accessors for FFI users that would rather not lay out tender_entry themselves. */

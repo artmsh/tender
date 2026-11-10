@@ -136,6 +136,15 @@ pub const Options = struct {
     /// client's identity to the server: EXCHANGE_ID sends the owner plus a suffix drawn for each Client (`identity`), so
     /// clients that share a name, in one process, in several, or on several machines, do not end each other's sessions.
     owner: []const u8 = "tender",
+    /// A fixed EXCHANGE_ID identity, sent as it is (up to opaque_limit bytes) in place of the owner and a drawn suffix.
+    /// A drawn identity is new for every Client, so a process that ends without close, killed or crashed, leaves its
+    /// client record on the server until the lease runs out, and the next run cannot take it over; barge before c3bdaf4
+    /// keeps 8 records, so a pool of six connections restarted twice within a lease is refused NFS4ERR_RESOURCE. A
+    /// program that runs as one instance under a name it keeps, such as one connection of a pool or one TV, passes a
+    /// fixed identity instead, and its next run is that client restarting (RFC 8881 §18.35.4 case 5), which replaces the
+    /// old record. Two live clients with one fixed identity end each other's sessions, so it must name one connection
+    /// on one machine.
+    identity: ?[]const u8 = null,
     auth: Auth = .none,
     /// 1 for NFSv4.1, 2 for NFSv4.2. Nothing this client sends differs between them.
     minor: u32 = 2,
@@ -161,27 +170,37 @@ pub const Options = struct {
 var fallback_draws: std.atomic.Value(u32) = .init(0);
 
 /// 64 bits for a Client's identity that no other Client, in this process or elsewhere, should draw. They come from the
-/// operating system through the Io (arc4random, getrandom or /dev/urandom, with or without libc, Linux armv7 included);
-/// where it has none to give, such as an Io without entropy, from both clocks, a count of draws and `salt`, mixed.
-fn identitySuffix(io: Io, salt: usize) u64 {
+/// operating system through the Io: arc4random on macOS, the getrandom syscall on Linux, with or without libc, armv7
+/// included. Where it has none to give, such as an Io without entropy or a Linux kernel older than getrandom (3.17), they
+/// come from both clocks, a count of draws and `salt`, mixed. A cancelation that arrives during the draw is returned, not
+/// taken for a missing source, so that the connect it belongs to stops.
+fn identitySuffix(io: Io, salt: usize) error{Canceled}!u64 {
     var suffix: u64 = undefined;
-    io.randomSecure(std.mem.asBytes(&suffix)) catch {
-        const parts: [4]u64 = .{
-            @bitCast(@as(i64, @truncate(Io.Clock.Timestamp.now(io, .real).raw.toNanoseconds()))),
-            @bitCast(@as(i64, @truncate(Io.Clock.Timestamp.now(io, .awake).raw.toNanoseconds()))),
-            fallback_draws.fetchAdd(1, .monotonic),
-            salt,
-        };
-        suffix = std.hash.Wyhash.hash(0, std.mem.asBytes(&parts));
+    io.randomSecure(std.mem.asBytes(&suffix)) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.EntropyUnavailable => {
+            const parts: [4]u64 = .{
+                @bitCast(@as(i64, @truncate(Io.Clock.Timestamp.now(io, .real).raw.toNanoseconds()))),
+                @bitCast(@as(i64, @truncate(Io.Clock.Timestamp.now(io, .awake).raw.toNanoseconds()))),
+                fallback_draws.fetchAdd(1, .monotonic),
+                salt,
+            };
+            suffix = std.hash.Wyhash.hash(0, std.mem.asBytes(&parts));
+        },
     };
     return suffix;
 }
 
-/// A co_ownerid: `<owner>/<suffix in 16 hex digits>`, the owner cut short where the whole would pass opaque_limit.
+/// The longest identity tender draws: 128 bytes, the most a co_ownerid may be for barge before f767d48, which refuses a
+/// longer one with NFS4ERR_RESOURCE. The owner in a drawn identity is there for a person reading the server's state and
+/// the suffix is what makes it unique, so the owner is cut short rather than the connect refused.
+const drawn_identity_limit = 128;
+
+/// A co_ownerid: `<owner>/<suffix in 16 hex digits>`, the owner cut short where the whole would pass drawn_identity_limit.
 /// The cut may split a UTF-8 sequence; co_ownerid is opaque, and the tag keeps the owner whole.
 fn formatIdentity(buf: *[opaque_limit]u8, owner: []const u8, suffix: u64) []u8 {
     const tail = "/".len + 16;
-    const name = owner[0..@min(owner.len, opaque_limit - tail)];
+    const name = owner[0..@min(owner.len, drawn_identity_limit - tail)];
     return std.fmt.bufPrint(buf, "{s}/{x:0>16}", .{ name, suffix }) catch unreachable;
 }
 
@@ -248,9 +267,10 @@ pub const Client = struct {
     host: []u8,
     /// Our copy of opts.owner, the compound tag: a caller may free theirs after connect (babashka.ffi does).
     owner: []u8 = &.{},
-    /// The EXCHANGE_ID co_ownerid, `<owner>/<16 hex digits>`, drawn once in connect and kept for the life of the Client.
-    /// The verifier changes with every open, so a reopen is this client restarting and replaces its own dead session
-    /// (RFC 8881 §18.35.4 case 5); no other client, in this process or another, has the same identity to end it with.
+    /// The EXCHANGE_ID co_ownerid, `<owner>/<16 hex digits>` drawn once in connect, or opts.identity copied, and kept
+    /// for the life of the Client. The verifier changes with every open, so a reopen is this client restarting and
+    /// replaces its own dead session (RFC 8881 §18.35.4 case 5); no other client, in this process or another, has a
+    /// drawn identity to end it with.
     identity_buf: [opaque_limit]u8 = undefined,
     identity_len: u16 = 0,
     /// Whether `stream` holds an open socket, so a connection is never closed twice.
@@ -287,17 +307,23 @@ pub const Client = struct {
     const anonymous: [16]u8 = @splat(0);
     const header_room: u32 = 4096;
 
+    /// The bytes a reply may carry beyond its headers: the granted reply size less 4 KiB. A grant of 8 KiB or less
+    /// gets half of it instead, so that a server granting 4 KiB or less is asked for something rather than for an
+    /// underflowed 4 GiB, which panics in a safe build; never 0, which would ask for nothing forever.
+    fn replyRoom(c: *const Client) u32 {
+        const room = if (c.max_response > 2 * header_room) c.max_response - header_room else c.max_response / 2;
+        return @max(1, room);
+    }
+
     /// Bytes per READ: `chunk`, or less when the granted reply size leaves less room. A server caps a READ at what its
     /// reply can carry (barge does) or refuses the reply (NFS4ERR_REP_TOO_BIG), so asking for more than the grant buys
-    /// only a short read and a second round trip. A grant too small for the usual header room gets half of it, and the
-    /// count is never 0, which would ask for nothing forever.
+    /// only a short read and a second round trip. Never 0, also with a chunk of 0.
     fn readCount(c: *const Client) u32 {
-        const room = if (c.max_response > 2 * header_room) c.max_response - header_room else c.max_response / 2;
-        return @max(1, @min(c.opts.chunk, room));
+        return @max(1, @min(c.opts.chunk, c.replyRoom()));
     }
 
     /// Connect and make a session: EXCHANGE_ID, CREATE_SESSION, and a GETATTR of the root for lease_time. A session lost
-    /// during this handshake is not tried again: no other client has this one's identity, so only the server can have
+    /// during this handshake is not tried again: no other client has a drawn identity, so only the server can have
     /// dropped it, and a caller is better told so than made to wait a second handshake.
     pub fn connect(io: Io, gpa: std.mem.Allocator, host: []const u8, port: u16, opts: Options) !*Client {
         const c = try gpa.create(Client);
@@ -314,14 +340,19 @@ pub const Client = struct {
         errdefer gpa.free(c.host);
         errdefer gpa.free(c.owner);
         c.opts.owner = c.owner;
-        c.identity_len = @intCast(formatIdentity(&c.identity_buf, c.owner, identitySuffix(io, @intFromPtr(c))).len);
+        if (opts.identity) |fixed| {
+            const n = @min(fixed.len, opaque_limit);
+            @memcpy(c.identity_buf[0..n], fixed[0..n]);
+            c.identity_len = @intCast(n);
+        } else c.identity_len = @intCast(formatIdentity(&c.identity_buf, c.owner, try identitySuffix(io, @intFromPtr(c))).len);
+        c.opts.identity = if (opts.identity != null) c.identity() else null; // the caller's copy may be freed, as the owner's may
         c.seqids = try gpa.alloc(u32, opts.slots);
         errdefer gpa.free(c.seqids);
         try c.open();
         return c;
     }
 
-    /// The co_ownerid this Client sends in EXCHANGE_ID, `<owner>/<16 hex digits>`.
+    /// The co_ownerid this Client sends in EXCHANGE_ID: `<owner>/<16 hex digits>`, or the fixed identity it was given.
     pub fn identity(c: *const Client) []const u8 {
         return c.identity_buf[0..c.identity_len];
     }
@@ -359,6 +390,12 @@ pub const Client = struct {
         defer gpa.free(rep.buf);
         try rep.next(c, .exchange_id);
         c.clientid = try rep.r.hyper();
+        // From here the server keeps a client record for this identity. A handshake that fails past this point gives it
+        // back, as close does, while the connection still answers: a drawn identity is never sent again, so its record
+        // would otherwise hold one of the server's places (barge before c3bdaf4 has 8) until the lease ran out. After a
+        // timeout or a lost connection the connection is dead and there is nobody to tell.
+        var session_made = false;
+        errdefer if (!c.dead) c.goodbye(session_made);
         const sequence = try rep.r.word();
 
         // CREATE_SESSION: the channel. What we ask for and what we get can differ; the reply says.
@@ -386,6 +423,7 @@ pub const Client = struct {
         defer gpa.free(rep2.buf);
         try rep2.next(c, .create_session);
         @memcpy(&c.session, try rep2.r.fixed(16));
+        session_made = true;
         _ = try rep2.r.word(); // sequence
         _ = try rep2.r.word(); // flags
         _ = try rep2.r.word(); // fore channel: headerpad
@@ -424,14 +462,29 @@ pub const Client = struct {
         c.log("session with {s}:{d} as {s}, {d} slots, {d}-byte replies, {d} s lease", .{ c.host, c.addr.getPort(), c.identity(), c.slots, c.max_response, c.lease });
     }
 
-    /// The TCP connect, given up after timeout_ms with error.Timeout. A host that drops packets would otherwise hold
-    /// the caller for the OS's own connect timeout, 75 s on macOS, and the socket's receive timeout is no help because
-    /// it is set after the connect. Zig 0.17's threaded Io panics on a connect with a timeout option, so the connect
-    /// runs as a task of its own while this thread waits for it until the deadline, then cancels it: the Io interrupts
-    /// the connect with a signal and closes the socket. A connect that ran out of time counts as a death by timeout,
-    /// so that callers queued on the mutex behind a reopen fail at once instead of each waiting out its own connect.
-    /// With 0, or an Io that cannot run a task concurrently, the connect waits as long as the OS allows.
+    /// The TCP connect, given up after timeout_ms with error.Timeout. A connect that ran out of time, by timeout_ms or
+    /// by the OS's own connect timeout when that comes first, counts as a death by timeout, so that callers queued on
+    /// the mutex behind a reopen fail at once instead of each waiting out its own connect.
     fn dial(c: *Client) !Io.net.Stream {
+        const t0 = Io.Clock.Timestamp.now(c.io, .awake);
+        return c.connectWithin() catch |err| {
+            if (err == error.Timeout) {
+                const waited = t0.durationTo(Io.Clock.Timestamp.now(c.io, .awake)).raw.toMilliseconds();
+                c.log("no connection to {s}:{d} in {d} ms", .{ c.host, c.addr.getPort(), waited });
+                c.died_of_timeout = true;
+                _ = c.deaths.fetchAdd(1, .release);
+            }
+            return err;
+        };
+    }
+
+    /// The TCP connect, bounded by timeout_ms. A host that drops packets would otherwise hold the caller for the OS's
+    /// own connect timeout, 75 s on macOS, and the socket's receive timeout is no help because it is set after the
+    /// connect. Zig 0.17's threaded Io panics on a connect with a timeout option, so the connect runs as a task of its
+    /// own while this thread waits for it until the deadline, then cancels it: the Io interrupts the connect with a
+    /// signal and closes the socket. With 0, or an Io that cannot run a task concurrently, the connect waits as long as
+    /// the OS allows.
+    fn connectWithin(c: *Client) !Io.net.Stream {
         const io = c.io;
         if (c.opts.timeout_ms == 0) return connectTcp(c.addr, io, null);
         const limit: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(c.opts.timeout_ms), .clock = .awake } };
@@ -444,11 +497,6 @@ pub const Client = struct {
             // The connect may have finished between the deadline and the cancel; that socket is closed unused, so
             // that a connect reported as timed out never leaves one open.
             if (attempt.cancel(io)) |late| late.close(io) else |_| {}
-            if (e == error.Timeout) {
-                c.log("no connection to {s}:{d} in {d} ms", .{ c.host, c.addr.getPort(), c.opts.timeout_ms });
-                c.died_of_timeout = true;
-                _ = c.deaths.fetchAdd(1, .release);
-            }
             return e;
         };
         return attempt.await(io);
@@ -480,7 +528,7 @@ pub const Client = struct {
     pub fn close(c: *Client) void {
         c.stop.store(true, .release);
         c.mutex.lockUncancelable(c.io);
-        if (!c.dead) c.goodbye();
+        if (!c.dead) c.goodbye(true);
         if (c.stream_open) c.stream.close(c.io);
         c.stream_open = false;
         c.dead = true;
@@ -492,13 +540,19 @@ pub const Client = struct {
         c.gpa.destroy(c);
     }
 
-    fn goodbye(c: *Client) void {
-        var req = c.begin(null) catch return;
-        req.op(.destroy_session) catch return;
-        req.w.fixed(&c.session) catch return;
-        c.send(&req) catch return;
-        var rep = c.receive(c.gpa) catch return;
-        c.gpa.free(rep.buf);
+    /// DESTROY_SESSION when there is a session, then DESTROY_CLIENTID, each answer read and dropped: nothing is left
+    /// to do about a goodbye the server refuses.
+    fn goodbye(c: *Client, session: bool) void {
+        var req: Request = undefined;
+        var rep: Reply = undefined;
+        if (session) {
+            req = c.begin(null) catch return;
+            req.op(.destroy_session) catch return;
+            req.w.fixed(&c.session) catch return;
+            c.send(&req) catch return;
+            rep = c.receive(c.gpa) catch return;
+            c.gpa.free(rep.buf);
+        }
         req = c.begin(null) catch return;
         req.op(.destroy_clientid) catch return;
         req.w.hyper(c.clientid) catch return;
@@ -683,9 +737,17 @@ pub const Client = struct {
         var mark_bytes: [4]u8 = undefined;
         rd.readSliceAll(&mark_bytes) catch |e| return c.readFailed(e, since);
         const mark = std.mem.readInt(u32, &mark_bytes, .big);
-        if (mark & 0x80000000 == 0) return error.Fragmented;
+        // Either way the record is left unread on the socket, so the next read would start inside it: the connection
+        // is finished, and the next call makes a new one.
+        if (mark & 0x80000000 == 0) {
+            c.dead = true;
+            return error.Fragmented;
+        }
         const len = mark & 0x7fffffff;
-        const buf = try gpa.alloc(u8, len);
+        const buf = gpa.alloc(u8, len) catch |err| {
+            c.dead = true;
+            return err;
+        };
         errdefer gpa.free(buf);
         rd.readSliceAll(buf) catch |e| return c.readFailed(e, since);
         var rep: Reply = .{ .buf = buf, .r = .{ .data = buf }, .xid = 0, .status = 0, .count = 0 };
@@ -874,7 +936,7 @@ pub const Client = struct {
         }
         fn build(j: *ListJob, i: usize, req: *Request) !void {
             const p = j.pieces.items[i];
-            const maxcount = j.c.max_response - header_room;
+            const maxcount = j.c.replyRoom();
             try req.op(.putfh);
             try req.w.bytes(j.dirs[p.dir].slice());
             try req.op(.readdir);
@@ -934,7 +996,9 @@ pub const Client = struct {
         };
     }
 
-    /// The batch behind listManyWithErrors. When it fails it has freed every entry it read and written nothing to out.
+    /// The batch behind listManyWithErrors. When it fails it has freed every entry it read, and out may hold slices it
+    /// had already moved there and then freed: listManyWithErrors overwrites every out[i] then, and no other caller may
+    /// read out after a failure.
     fn listManyBatch(c: *Client, gpa: std.mem.Allocator, dirs: []const Fh, out: [][]Entry, errs: []?anyerror) !void {
         try c.enter();
         defer c.mutex.unlock(c.io);
@@ -1015,10 +1079,22 @@ pub const Client = struct {
         }
 
         /// Makes the buffer hold at least `end` bytes: the hint's worth when the first bytes land, then doubling, so a
-        /// file that grew well past its hint is not copied again for every READ.
+        /// file whose hint was right is copied into place once, and one that grew well past its hint is not copied
+        /// again for every READ. The hint's worth is never more than an end a READ has already reported, and is skipped
+        /// when this machine cannot address it or the allocator will not give it: a stale hint far above the file's
+        /// size must not fail the file, or on 32-bit ARM, where a hint of 4 GiB does not fit in usize, the whole batch.
         fn reserve(f: *FileRead, gpa: std.mem.Allocator, hint: u64, end: u64) !void {
             if (end <= f.buf.len) return;
-            const want = if (f.buf.len == 0) @max(hint, end) else @max(end, @min(2 * @as(u64, f.buf.len), std.math.maxInt(usize)));
+            if (f.buf.len == 0) {
+                const planned = @max(end, @min(hint, f.eof orelse hint));
+                if (std.math.cast(usize, planned)) |n| {
+                    if (gpa.alloc(u8, n)) |b| {
+                        f.buf = b;
+                        return;
+                    } else |_| {}
+                }
+            }
+            const want = @max(end, @min(2 * @as(u64, f.buf.len), std.math.maxInt(usize)));
             f.buf = try gpa.realloc(f.buf, std.math.cast(usize, want) orelse return error.OutOfMemory);
         }
 
@@ -1087,8 +1163,10 @@ pub const Client = struct {
         }
 
         /// Every READ of a file whose size is known goes out at once. The last asks for a whole step whatever the hint
-        /// says is left, so a file that grew a little is still read in that round. A file of unknown size gets one READ,
-        /// with GETATTR of the size, and the rest once that answers. A rerun after a lost session starts here again.
+        /// says is left, so a file that grew by less than what that step had to spare is still read in that round; one
+        /// whose hint is a multiple of the step, or that grew by more, is read on a step per round trip. A file of
+        /// unknown size gets one READ, with GETATTR of the size, and the rest once that answers. A rerun after a lost
+        /// session starts here again.
         fn reset(j: *ReadJob) !void {
             for (j.files) |*f| f.deinit(j.gpa);
             @memset(j.errs, null);
@@ -1101,6 +1179,15 @@ pub const Client = struct {
         }
         fn count(j: *ReadJob) usize {
             return j.pieces.items.len;
+        }
+        /// A READ not worth sending: its file has failed, or a READ has already reported an end at or before its
+        /// offset, so its reply could neither add a byte nor move the end. A hint far above the file's size plans a
+        /// READ per step up to the hint; these are the ones runBatch skips once the first round has found the end.
+        fn needless(j: *ReadJob, i: usize) bool {
+            const p = j.pieces.items[i];
+            if (j.errs[p.file] != null) return true;
+            const end = j.files[p.file].eof orelse return false;
+            return p.offset >= end;
         }
         fn build(j: *ReadJob, i: usize, req: *Request) !void {
             const p = j.pieces.items[i];
@@ -1252,6 +1339,10 @@ pub const Client = struct {
             var lost = false;
             while (done < job.count()) {
                 while (next < job.count() and in_flight < c.slots) : (next += 1) {
+                    if (@hasDecl(Job, "needless") and job.needless(next)) {
+                        done += 1;
+                        continue;
+                    }
                     var req = try c.begin(in_flight); // slots 0..in_flight-1 are free this round: every round drains fully
                     try job.build(next, &req);
                     try xids.append(gpa, req.xid);
@@ -1477,21 +1568,204 @@ test "a directory that fails after some of its entries arrived is empty, and the
     try std.testing.expect(!t.c.dead);
 }
 
-test "an identity is the owner and 16 hex digits, cut to NFS4_OPAQUE_LIMIT" {
+test "an identity is the owner and 16 hex digits, the owner cut so that the whole fits in 128 bytes" {
     var buf: [opaque_limit]u8 = undefined;
     try std.testing.expectEqualStrings("vitrine/00000000deadbeef", formatIdentity(&buf, "vitrine", 0xdeadbeef));
     try std.testing.expectEqualStrings("/ffffffffffffffff", formatIdentity(&buf, "", std.math.maxInt(u64)));
     const long: [2000]u8 = @splat('x');
     const id = formatIdentity(&buf, &long, 1);
-    try std.testing.expectEqual(@as(usize, opaque_limit), id.len);
+    try std.testing.expectEqual(@as(usize, drawn_identity_limit), id.len);
     try std.testing.expectStringStartsWith(id, "xxxxxxxx");
     try std.testing.expectStringEndsWith(id, "x/0000000000000001");
+    // The longest owner kept whole: 111 bytes and the 17 of the suffix are barge 0ef82fa's 128.
+    try std.testing.expectEqual(@as(usize, 128), formatIdentity(&buf, long[0..111], 1).len);
+    try std.testing.expectEqual(@as(usize, 128), formatIdentity(&buf, long[0..112], 1).len);
 }
 
 test "identities drawn one after another differ, with a random source and without" {
-    try std.testing.expect(identitySuffix(std.testing.io, 0) != identitySuffix(std.testing.io, 0));
+    try std.testing.expect(try identitySuffix(std.testing.io, 0) != try identitySuffix(std.testing.io, 0));
     // Io.failing has no entropy and no clock, so only the count of draws can tell these two apart.
-    try std.testing.expect(identitySuffix(Io.failing, 0) != identitySuffix(Io.failing, 0));
+    try std.testing.expect(try identitySuffix(Io.failing, 0) != try identitySuffix(Io.failing, 0));
+}
+
+/// One record: an RPC reply to a COMPOUND whose results are `results`, already encoded, with the compound's status.
+fn compoundReply(w: *xdr.Writer, status: u32, count: u32, results: []const u8) !void {
+    const start = w.list.items.len;
+    try w.word(0); // record mark, patched below
+    try w.word(0); // xid: the handshake reads its replies in order
+    try w.word(1); // REPLY
+    try w.word(0); // MSG_ACCEPTED
+    try w.word(0); // verifier: AUTH_NONE, empty
+    try w.bytes("");
+    try w.word(0); // SUCCESS
+    try w.word(status);
+    try w.bytes(""); // tag
+    try w.word(count);
+    try w.list.appendSlice(w.gpa, results);
+    w.patch(start, 0x80000000 | @as(u32, @intCast(w.list.items.len - start - 4)));
+}
+
+/// The server side of a handshake test: answers with `replies`, then records the first operation of every compound the
+/// client sent (the one after SEQUENCE, for a compound that starts with it) and the clientid of a DESTROY_CLIENTID,
+/// until the client closes the connection.
+const HandshakeServer = struct {
+    server: Io.net.Server,
+    replies: []const u8,
+    ops: [8]u32 = undefined,
+    n: usize = 0,
+    destroyed: u64 = 0,
+
+    fn run(h: *HandshakeServer) void {
+        h.serve() catch {};
+    }
+
+    fn serve(h: *HandshakeServer) !void {
+        const io = std.testing.io;
+        var peer = try h.server.accept(io);
+        defer peer.close(io);
+        var wbuf: [256]u8 = undefined;
+        var pw = peer.writer(io, &wbuf);
+        try pw.interface.writeAll(h.replies);
+        try pw.interface.flush();
+        var rbuf: [4096]u8 = undefined;
+        var pr = peer.reader(io, &rbuf);
+        var record: [4096]u8 = undefined;
+        while (h.n < h.ops.len) {
+            var mark: [4]u8 = undefined;
+            pr.interface.readSliceAll(&mark) catch return;
+            const len = std.mem.readInt(u32, &mark, .big) & 0x7fffffff;
+            try pr.interface.readSliceAll(record[0..len]);
+            var r: xdr.Reader = .{ .data = record[0..len] };
+            for (0..6) |_| _ = try r.word(); // xid, CALL, RPC version, program, version, procedure
+            _ = try r.word(); // credential
+            _ = try r.bytes();
+            _ = try r.word(); // verifier
+            _ = try r.bytes();
+            _ = try r.bytes(); // tag
+            _ = try r.word(); // minor version
+            _ = try r.word(); // operation count
+            var op = try r.word();
+            if (op == @intFromEnum(Op.sequence)) {
+                _ = try r.fixed(32); // session, sequenceid, slotid, highest slotid, cachethis
+                op = try r.word();
+            }
+            if (op == @intFromEnum(Op.destroy_clientid)) h.destroyed = try r.hyper();
+            h.ops[h.n] = op;
+            h.n += 1;
+        }
+    }
+};
+
+/// A client that has not connected yet, pointed at `addr`, and one try at its handshake against a HandshakeServer that
+/// answers with `replies`. Returns what the handshake came to, with `ops` holding what the client sent.
+fn handshake(replies: []const u8, ops: *std.ArrayList(u32), destroyed: *u64) !void {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const any = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var h: HandshakeServer = .{ .server = try any.listen(io, .{}), .replies = replies };
+    defer h.server.deinit(io);
+    var seqids: [1]u32 = .{0};
+    var c: Client = .{ .io = io, .gpa = gpa, .opts = .{ .timeout_ms = 2000, .slots = 1 }, .addr = h.server.socket.address, .host = @constCast("127.0.0.1"), .xid = 1, .seqids = &seqids };
+    const t = try std.Thread.spawn(.{}, HandshakeServer.run, .{&h});
+    const result = c.open();
+    if (result) |_| {
+        c.stream.close(io);
+    } else |_| {}
+    t.join();
+    try ops.appendSlice(gpa, h.ops[0..h.n]);
+    destroyed.* = h.destroyed;
+    return result;
+}
+
+test "a handshake refused after EXCHANGE_ID gives the client record back" {
+    const gpa = std.testing.allocator;
+    var w: xdr.Writer = .{ .gpa = gpa };
+    defer w.deinit();
+    var res: xdr.Writer = .{ .gpa = gpa };
+    defer res.deinit();
+    try res.word(@intFromEnum(Op.exchange_id));
+    try res.word(0);
+    try res.hyper(0x1122334455667788); // clientid
+    try res.word(1); // sequenceid
+    try compoundReply(&w, 0, 1, res.list.items);
+    res.list.clearRetainingCapacity();
+    try res.word(@intFromEnum(Op.create_session));
+    try res.word(10006); // SERVERFAULT
+    try compoundReply(&w, 10006, 1, res.list.items);
+    res.list.clearRetainingCapacity();
+    try res.word(@intFromEnum(Op.destroy_clientid));
+    try res.word(0);
+    try compoundReply(&w, 0, 1, res.list.items);
+
+    var ops: std.ArrayList(u32) = .empty;
+    defer ops.deinit(gpa);
+    var destroyed: u64 = 0;
+    try std.testing.expectError(error.NfsError, handshake(w.list.items, &ops, &destroyed));
+    try std.testing.expectEqualSlices(u32, &.{ @intFromEnum(Op.exchange_id), @intFromEnum(Op.create_session), @intFromEnum(Op.destroy_clientid) }, ops.items);
+    try std.testing.expectEqual(@as(u64, 0x1122334455667788), destroyed);
+}
+
+test "a handshake refused after CREATE_SESSION gives the session and the client record back" {
+    const gpa = std.testing.allocator;
+    var w: xdr.Writer = .{ .gpa = gpa };
+    defer w.deinit();
+    var res: xdr.Writer = .{ .gpa = gpa };
+    defer res.deinit();
+    try res.word(@intFromEnum(Op.exchange_id));
+    try res.word(0);
+    try res.hyper(0x1122334455667788);
+    try res.word(1);
+    try compoundReply(&w, 0, 1, res.list.items);
+    res.list.clearRetainingCapacity();
+    try res.word(@intFromEnum(Op.create_session));
+    try res.word(0);
+    try res.fixed(&@as([16]u8, @splat(7))); // session
+    for ([_]u32{ 1, 0, 0, 1 << 20, 1 << 20, 4096, 8, 1 }) |v| try res.word(v); // sequence, flags, headerpad, sizes, maxops, slots
+    try compoundReply(&w, 0, 1, res.list.items);
+    res.list.clearRetainingCapacity();
+    try res.word(@intFromEnum(Op.sequence));
+    try res.word(0);
+    try res.fixed(&@as([36]u8, @splat(0)));
+    try res.word(@intFromEnum(Op.putrootfh));
+    try res.word(0);
+    try res.word(@intFromEnum(Op.getattr));
+    try res.word(13); // ACCESS
+    try compoundReply(&w, 13, 3, res.list.items);
+    for ([_]Op{ .destroy_session, .destroy_clientid }) |op| {
+        res.list.clearRetainingCapacity();
+        try res.word(@intFromEnum(op));
+        try res.word(0);
+        try compoundReply(&w, 0, 1, res.list.items);
+    }
+
+    var ops: std.ArrayList(u32) = .empty;
+    defer ops.deinit(gpa);
+    var destroyed: u64 = 0;
+    try std.testing.expectError(error.AccessDenied, handshake(w.list.items, &ops, &destroyed));
+    try std.testing.expectEqualSlices(u32, &.{
+        @intFromEnum(Op.exchange_id),     @intFromEnum(Op.create_session),   @intFromEnum(Op.putrootfh),
+        @intFromEnum(Op.destroy_session), @intFromEnum(Op.destroy_clientid),
+    }, ops.items);
+    try std.testing.expectEqual(@as(u64, 0x1122334455667788), destroyed);
+}
+
+test "READDIR and READ ask for something sane whatever reply size the server grants" {
+    var seqids: [1]u32 = .{0};
+    var c: Client = .{ .io = undefined, .gpa = std.testing.allocator, .opts = .{}, .addr = undefined, .host = &.{}, .xid = 0, .seqids = &seqids };
+    for ([_]u32{ 0, 1, 4096, 4097, 8192, 8193, (1 << 20) + 4096 }) |grant| {
+        c.max_response = grant;
+        const room = c.replyRoom();
+        try std.testing.expect(room >= 1 and room <= @max(1, grant));
+        var job: Client.ListJob = .{ .c = &c, .gpa = c.gpa, .dirs = &.{.{}}, .lists = &.{}, .errs = &.{} };
+        defer job.pieces.deinit(c.gpa);
+        try job.pieces.append(c.gpa, .{ .dir = 0, .cookie = 0, .verifier = @splat(0) });
+        var req = try c.begin(0);
+        defer req.deinit();
+        try job.build(0, &req); // a grant of 4096 or less used to underflow here, a panic in a safe build
+        var r: xdr.Reader = .{ .data = req.w.list.items[req.w.list.items.len - 5 * 4 ..] }; // then a bitmap of two words
+        try std.testing.expectEqual(room, try r.word()); // dircount
+        try std.testing.expectEqual(room, try r.word()); // maxcount
+    }
 }
 
 test "status names" {
@@ -1708,6 +1982,8 @@ const FakeServer = struct {
     cap: u32 = std.math.maxInt(u32),
     /// Report eof only to a READ that returns nothing, as some servers do for a READ that ends exactly at the end.
     lazy_eof: bool = false,
+    /// The client's slots: the most READs in one round, as runBatch sends them.
+    slots: usize = std.math.maxInt(usize),
     reads: usize = 0,
     getattrs: usize = 0,
     largest_ask: u32 = 0,
@@ -1763,9 +2039,9 @@ const FakeServer = struct {
     }
 };
 
-/// readMany against a FakeServer, a round at a time as runBatch sends them, each round's replies taken last first. With
-/// `lost_after`, the batch stops after that many rounds and is run again from the start, as after a lost session.
-/// Returns the rounds of the last run.
+/// readMany against a FakeServer, a round at a time as runBatch sends them, at most `slots` READs to a round and none
+/// that runBatch would skip, each round's replies taken last first. With `lost_after`, the batch stops after that many
+/// rounds and is run again from the start, as after a lost session. Returns the rounds of the last run.
 fn readFake(s: *FakeServer, names: []const []const u8, sizes: []const ?u64, chunk: u32, grant: u32, out: []ReadResult, lost_after: ?usize) !usize {
     const gpa = std.testing.allocator;
     const c = try gpa.create(Client);
@@ -1789,30 +2065,31 @@ fn readFake(s: *FakeServer, names: []const []const u8, sizes: []const ?u64, chun
         var next: usize = 0;
         while (next < job.count()) : (rounds += 1) {
             if (runs == 2 and rounds == lost_after.?) break;
-            const end = job.count();
-            var replies: std.ArrayList([]u8) = .empty;
+            const Sent = struct { piece: usize, reply: []u8 };
+            var sent: std.ArrayList(Sent) = .empty;
             defer {
-                for (replies.items) |b| gpa.free(b);
-                replies.deinit(gpa);
+                for (sent.items) |x| gpa.free(x.reply);
+                sent.deinit(gpa);
             }
-            for (next..end) |i| {
+            while (next < job.count() and sent.items.len < s.slots) : (next += 1) {
+                if (job.needless(next)) continue;
                 var req: Client.Request = .{ .w = .{ .gpa = gpa }, .xid = 0, .slot = null, .count_at = 0 };
                 defer req.deinit();
-                try job.build(i, &req);
-                try replies.ensureUnusedCapacity(gpa, 1);
-                replies.appendAssumeCapacity(try s.answer(gpa, req.w.list.items));
+                try job.build(next, &req);
+                try sent.ensureUnusedCapacity(gpa, 1);
+                sent.appendAssumeCapacity(.{ .piece = next, .reply = try s.answer(gpa, req.w.list.items) });
             }
-            var k = end;
-            while (k > next) {
+            if (sent.items.len == 0) break;
+            var k = sent.items.len;
+            while (k > 0) {
                 k -= 1;
-                const buf = replies.items[k - next];
-                var rep: Client.Reply = .{ .buf = buf, .r = .{ .data = buf }, .xid = 0, .status = 0, .count = 0 };
-                job.take(k, &rep) catch |err| switch (err) {
+                const x = sent.items[k];
+                var rep: Client.Reply = .{ .buf = x.reply, .r = .{ .data = x.reply }, .xid = 0, .status = 0, .count = 0 };
+                job.take(x.piece, &rep) catch |err| switch (err) {
                     error.OutOfMemory => return err,
-                    else => job.failed(k, err),
+                    else => job.failed(x.piece, err),
                 };
             }
-            next = end;
         }
     }
     try job.results(out);
@@ -1894,6 +2171,25 @@ test "readMany run again after a lost session starts each file over" {
     _ = try readFake(&s, &.{ "grew", "a" }, &.{ 4, 12 }, 4, 1 << 20, &out, 2);
     try expectResult(out[0], photo);
     try expectResult(out[1], photo[0..12]);
+}
+
+test "a size hint far above the file costs one round of READs past the end, and no buffer of its size" {
+    // A 36-byte file whose hint says 64 times that: 576 READs of 4 planned. Eight slots: the second round finds the
+    // end, and every READ after it is skipped rather than sent to come back empty.
+    var s: FakeServer = .{ .files = &.{.{ "a", photo }}, .slots = 8 };
+    var out: [1]ReadResult = undefined;
+    const rounds = try readFake(&s, &.{"a"}, &.{64 * photo.len}, 4, 1 << 20, &out, null);
+    try expectResult(out[0], photo);
+    try std.testing.expectEqual(@as(usize, 2), rounds);
+    try std.testing.expectEqual(@as(usize, 16), s.reads);
+    // A hint no allocator gives, as one of 4 GiB or more is on 32-bit ARM: the buffer is sized by the bytes instead.
+    const gpa = std.testing.allocator;
+    var f: Client.FileRead = .{};
+    defer f.deinit(gpa);
+    for ([_]u64{ 0, 4, 8 }) |off| _ = f.ask(off, 4);
+    for ([_]u64{ 0, 4, 8 }) |off| _ = try landFrom(&f, "0123456789", std.math.maxInt(u64), off, 4, 4, 4);
+    try std.testing.expect(f.buf.len < 64);
+    try expectFile(&f, "0123456789");
 }
 
 test "readMany fails a missing file alone, and a file whose READs make no progress" {

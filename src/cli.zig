@@ -1,4 +1,4 @@
-//! tender ls|stat|cat|walk nfs://host[:port]/path [--owner NAME] [--timeout MS] [--sys] [--port N] [-v]
+//! tender ls|stat|cat|walk nfs://host[:port]/path [--owner NAME] [--identity ID] [--timeout MS] [--sys] [--port N] [-v]
 const std = @import("std");
 const tender = @import("tender");
 
@@ -8,7 +8,8 @@ const usage =
     \\  stat    the attributes of one file or directory
     \\  cat     write the file to stdout
     \\  walk    list every directory below the path, all of a level at once, and print counts
-    \\options: --port N (2049)  --owner NAME (tender)  --timeout MS (10000)  --sys (AUTH_SYS)  --print (walk: every path)  -v (session log)
+    \\options: --port N (2049)  --owner NAME (tender)  --identity ID (fixed EXCHANGE_ID identity)  --timeout MS (10000)
+    \\         --sys (AUTH_SYS)  --print (walk: every path)  -v (session log)
     \\
 ;
 
@@ -38,6 +39,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (k + 1 < args.len and std.mem.eql(u8, a, "--owner")) {
             k += 1;
             opts.owner = args[k];
+        } else if (k + 1 < args.len and std.mem.eql(u8, a, "--identity")) {
+            k += 1;
+            opts.identity = args[k];
         } else if (k + 1 < args.len and std.mem.eql(u8, a, "--timeout")) {
             k += 1;
             opts.timeout_ms = try std.fmt.parseInt(u32, args[k], 10);

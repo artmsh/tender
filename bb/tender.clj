@@ -16,6 +16,7 @@
               (throw (ex-info "libtender not found: zig build in ~/projects/tender, or set TENDER_LIB" {}))))))
 
 (ffi/defcfn ^:private c-connect       {:library lib} "tender_connect"        [:string :uint16 :string :uint32 :int :int] :pointer)
+(ffi/defcfn ^:private c-connect-as    {:library lib} "tender_connect_as"     [:string :uint16 :string :string :uint32 :int :int] :pointer)
 (ffi/defcfn ^:private c-connect-error {:library lib} "tender_connect_error"  [] :string)
 (ffi/defcfn ^:private c-close         {:library lib} "tender_close"          [:pointer] :void)
 (ffi/defcfn ^:private c-root          {:library lib} "tender_root"           [:pointer :pointer] :int)
@@ -74,12 +75,21 @@
 
 (defn connect
   "A session with the server at nfs://host[:port]/. Options: :timeout ms
-  (10000; 0 waits forever), :owner (\"tender\"), :keep-alive? (false),
-  :auth-sys? (false: AUTH_NONE), :port default when the URL has none (2049)."
+  (10000; 0 waits forever; it bounds the TCP connect too), :owner
+  (\"tender\", the tag the server logs), :identity (a fixed EXCHANGE_ID
+  identity for a connection that keeps its name across runs, such as one
+  of a pool, so that a restart after an exit without close! replaces its
+  record on the server; nil draws one per connection), :keep-alive?
+  (false), :auth-sys? (false: AUTH_NONE), :port default when the URL has
+  none (2049)."
   ([url] (connect url {}))
-  ([url {:keys [timeout owner keep-alive? auth-sys? port] :or {timeout 10000 owner "tender" keep-alive? false auth-sys? false port 2049}}]
+  ([url {:keys [timeout owner identity keep-alive? auth-sys? port] :or {timeout 10000 owner "tender" keep-alive? false auth-sys? false port 2049}}]
    (let [{:keys [host] p :port path :path} (parse url port)
-         ptr (c-connect host p owner timeout (if keep-alive? 1 0) (if auth-sys? 1 0))]
+         ka  (if keep-alive? 1 0)
+         sys (if auth-sys? 1 0)
+         ptr (if identity
+               (c-connect-as host p owner identity timeout ka sys)
+               (c-connect host p owner timeout ka sys))]
      (when (ffi/null? ptr)
        (throw (java.io.IOException. (str url ": " (c-connect-error)))))
      {:ptr ptr :url url :host (str host ":" p) :path path :timeout timeout

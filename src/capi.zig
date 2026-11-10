@@ -66,8 +66,19 @@ var hostname_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
 /// reply; 0 waits forever, and a connect as long as the OS allows. keep_alive != 0 starts the lease thread. auth_sys != 0
 /// sends AUTH_SYS with this process's uid and gid.
 export fn tender_connect(host: [*:0]const u8, port: u16, owner: ?[*:0]const u8, timeout_ms: u32, keep_alive: c_int, auth_sys: c_int) ?*Client {
+    return tender_connect_as(host, port, owner, null, timeout_ms, keep_alive, auth_sys);
+}
+
+/// tender_connect with a fixed EXCHANGE_ID identity, sent as it is in place of the owner and a drawn suffix; NULL draws
+/// one, as tender_connect does. For a program that runs as one instance under a name it keeps, such as one connection
+/// of a pool or one TV, so that a run after one that ended without tender_close is that client restarting and replaces
+/// its record on the server, where a drawn identity leaves the old record to expire with its lease. Two live clients
+/// with one identity end each other's sessions. A new function rather than a seventh argument, so that bindings of
+/// tender_connect keep working.
+export fn tender_connect_as(host: [*:0]const u8, port: u16, owner: ?[*:0]const u8, identity: ?[*:0]const u8, timeout_ms: u32, keep_alive: c_int, auth_sys: c_int) ?*Client {
     const opts: tender.Options = .{
         .owner = if (owner) |o| std.mem.span(o) else "tender",
+        .identity = if (identity) |i| std.mem.span(i) else null,
         .timeout_ms = timeout_ms,
         .auth = if (auth_sys != 0) tender.Auth.current(&hostname_buf) else .none,
     };
@@ -139,10 +150,11 @@ export fn tender_listdir(c: *Client, dir: *const CFh, out: *?[*]CEntry, count: *
 
 /// Lists several directories with every READDIR in flight at once. For each dirs[i], out[i] gets its entries
 /// and counts[i] their number, with codes[i] 0; a directory that could not be listed gets NULL, 0 and its code.
-/// Returns 0 when every directory was listed, else the first non-zero code. A call that fails as a whole (no reply
-/// within timeout_ms, the connection or the session lost again on the new session, no memory) puts its code in every
-/// codes[i] and returns it, so a caller that reads only the codes never takes an unlisted directory for an empty one.
-/// Free each out[i] with tender_free_entries.
+/// Returns 0 when every directory was listed, else the first non-zero code. A call that fails as a whole puts its code
+/// in every codes[i] and returns it, so a caller that reads only the codes never takes an unlisted directory for an
+/// empty one: -6 for no connection or no reply within timeout_ms, -3 for a connection lost again or not made at all,
+/// -5 for a session lost again, -1 for a new session the server refused or a reply that matched no request, -4 for no
+/// memory. Free each out[i] with tender_free_entries.
 export fn tender_listmany(c: *Client, dirs: [*]const CFh, n: u32, out: [*]?[*]CEntry, counts: [*]u32, codes: [*]c_int) c_int {
     for (0..n) |i| {
         out[i] = null;
@@ -296,7 +308,7 @@ test "a listmany that fails as a whole puts its code in every codes[i]" {
     var seqids: [1]u32 = .{0};
     const c = try std.testing.allocator.create(Client);
     defer std.testing.allocator.destroy(c);
-    c.* = .{ .io = t_io, .gpa = std.testing.allocator, .opts = .{}, .addr = addr, .host = &.{}, .xid = 1, .seqids = &seqids, .dead = true };
+    c.* = .{ .io = t_io, .gpa = std.testing.allocator, .opts = .{ .slots = 1 }, .addr = addr, .host = &.{}, .xid = 1, .seqids = &seqids, .dead = true };
 
     var dirs: [3]CFh = undefined;
     for (&dirs) |*d| d.* = CFh.from(try tender.Fh.from("d"));

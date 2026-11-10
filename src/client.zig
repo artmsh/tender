@@ -810,17 +810,32 @@ pub const Client = struct {
         }
     };
 
-    /// Lists several directories with every READDIR in flight at once, as many as there are slots. out[i] gets dirs[i]'s entries; a directory the server refused gets an empty list and its error is returned after the rest, and the caller still owns and frees every out[i]. When the batch itself fails (timeout, connection, session lost twice), out is not written at all.
+    /// Lists several directories with every READDIR in flight at once, as many as there are slots. out[i] gets dirs[i]'s entries; a directory that could not be listed gets an empty list, and the first such error is returned after the rest are done. When the batch fails as a whole (no reply within timeout_ms, the connection or the session lost again on the new session), every directory has failed with that error. Whatever it returns, out is written, and the caller owns and frees every out[i].
     pub fn listMany(c: *Client, gpa: std.mem.Allocator, dirs: []const Fh, out: [][]Entry) !void {
-        const errs = try gpa.alloc(?anyerror, dirs.len);
+        const errs = gpa.alloc(?anyerror, dirs.len) catch {
+            for (out) |*o| o.* = &.{};
+            return error.OutOfMemory;
+        };
         defer gpa.free(errs);
         try c.listManyWithErrors(gpa, dirs, out, errs);
         for (errs) |e| if (e) |x| return x;
     }
 
-    /// listMany with the error of each directory in errs[i] (null when it was listed). Fails only when the batch itself could not run, and then out is not written and every errs[i] is null.
-    pub fn listManyWithErrors(c: *Client, gpa: std.mem.Allocator, dirs: []const Fh, out: [][]Entry, errs: []?anyerror) !void {
+    /// listMany with each directory's outcome in errs[i]: null when it was listed, else its error, with out[i] empty even when some of its entries had arrived, because a partial listing must not pass for the whole directory. A batch that fails as a whole (no reply within timeout_ms, the connection or the session lost again on the new session, a caller queued behind another call's timeout) is a failure of every directory in it: every errs[i] gets that error, every out[i] is empty, and the call returns normally, so a caller that reads only errs never takes an unlisted directory for an empty one. The one error returned is OutOfMemory, and out and errs are written the same way then, every errs[i] OutOfMemory. The caller owns and frees every out[i], whatever happens.
+    pub fn listManyWithErrors(c: *Client, gpa: std.mem.Allocator, dirs: []const Fh, out: [][]Entry, errs: []?anyerror) error{OutOfMemory}!void {
         std.debug.assert(dirs.len == out.len and dirs.len == errs.len);
+        c.listManyBatch(gpa, dirs, out, errs) catch |err| {
+            // An empty slice owns no memory, so this cannot fail, and freeing it later is a no-op.
+            for (out, errs) |*o, *e| {
+                o.* = &.{};
+                e.* = err;
+            }
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+        };
+    }
+
+    /// The batch behind listManyWithErrors. When it fails it has freed every entry it read and written nothing to out.
+    fn listManyBatch(c: *Client, gpa: std.mem.Allocator, dirs: []const Fh, out: [][]Entry, errs: []?anyerror) !void {
         try c.enter();
         defer c.mutex.unlock(c.io);
         var job: ListJob = .{ .c = c, .gpa = gpa, .dirs = dirs, .lists = try gpa.alloc(std.ArrayList(Entry), dirs.len), .errs = errs };
@@ -833,7 +848,16 @@ pub const Client = struct {
             l.deinit(gpa);
         };
         try c.runBatch(gpa, ListJob, &job);
-        for (job.lists, 0..) |*l, i| out[i] = try l.toOwnedSlice(gpa);
+        var made: usize = 0;
+        errdefer for (out[0..made]) |o| freeEntries(gpa, o);
+        for (job.lists, errs, 0..) |*l, e, i| {
+            if (e != null) { // entries from an earlier READDIR, or from the start of the reply that failed, are not the directory
+                for (l.items) |x| gpa.free(x.name);
+                l.clearAndFree(gpa);
+            }
+            out[i] = try l.toOwnedSlice(gpa);
+            made += 1;
+        }
     }
 
     const ReadJob = struct {
@@ -1088,6 +1112,138 @@ test "a fattr4 with type, size and mtime decodes in attribute order" {
     try std.testing.expectEqual(Kind.reg, a.kind);
     try std.testing.expectEqual(@as(u64, 2_842_857), a.size);
     try std.testing.expectEqual(@as(i64, 1_700_000_000_250), a.mtime_ms);
+}
+
+/// A client with one slot on a socket whose other end the test holds: what the test writes to `peer` are the server's
+/// replies, written before the requests they answer. The listener is gone, so a new session the client tries is refused.
+const TestClient = struct {
+    c: *Client,
+    peer: Io.net.Stream,
+
+    fn init(io: Io, gpa: std.mem.Allocator) !TestClient {
+        const any = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        var server = try any.listen(io, .{});
+        defer server.deinit(io);
+        const c = try gpa.create(Client);
+        errdefer gpa.destroy(c);
+        c.* = .{ .io = io, .gpa = gpa, .opts = .{ .timeout_ms = 0, .slots = 1 }, .addr = server.socket.address, .host = &.{}, .xid = 100, .seqids = try gpa.alloc(u32, 1), .slots = 1, .max_response = 64 * 1024 };
+        errdefer gpa.free(c.seqids);
+        @memset(c.seqids, 0);
+        c.stream = try c.addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+        errdefer c.stream.close(io);
+        c.stream_open = true;
+        c.reader = c.stream.reader(io, &c.rbuf);
+        c.writer = c.stream.writer(io, &c.wbuf);
+        return .{ .c = c, .peer = try server.accept(io) };
+    }
+
+    fn deinit(t: *TestClient) void {
+        const io = t.c.io;
+        if (t.c.stream_open) t.c.stream.close(io);
+        t.peer.close(io);
+        t.c.gpa.free(t.c.seqids);
+        t.c.gpa.destroy(t.c);
+    }
+
+    fn reply(t: *TestClient, bytes: []const u8) !void {
+        var buf: [256]u8 = undefined;
+        var pw = t.peer.writer(t.c.io, &buf);
+        try pw.interface.writeAll(bytes);
+        try pw.interface.flush();
+    }
+
+    /// The reply to the READDIR of xid: the named entries without attributes and whether that was the end, or, with a
+    /// status, the READDIR failing with it.
+    fn readdirReply(w: *xdr.Writer, xid: u32, status: u32, names: []const []const u8, eof: bool) !void {
+        const start = w.list.items.len;
+        try w.word(0); // record mark, patched below
+        try w.word(xid);
+        try w.word(1); // REPLY
+        try w.word(0); // MSG_ACCEPTED
+        try w.word(0); // verifier: AUTH_NONE, empty
+        try w.bytes("");
+        try w.word(0); // SUCCESS
+        try w.word(status);
+        try w.bytes(""); // tag
+        try w.word(3);
+        try w.word(@intFromEnum(Op.sequence));
+        try w.word(0);
+        try w.fixed(&@as([36]u8, @splat(0))); // session, sequenceid, slotid, highest, target highest, status flags
+        try w.word(@intFromEnum(Op.putfh));
+        try w.word(0);
+        try w.word(@intFromEnum(Op.readdir));
+        try w.word(status);
+        if (status == 0) {
+            try w.fixed(&@as([8]u8, @splat(0))); // cookie verifier
+            for (names, 1..) |name, cookie| {
+                try w.word(1);
+                try w.hyper(cookie);
+                try w.bytes(name);
+                try w.word(0); // no attributes
+                try w.bytes("");
+            }
+            try w.word(0);
+            try w.word(@intFromBool(eof));
+        }
+        w.patch(start, 0x80000000 | @as(u32, @intCast(w.list.items.len - start - 4)));
+    }
+};
+
+test "a batch that breaks fails every directory, and keeps nothing of one it had half listed" {
+    const gpa = std.testing.allocator;
+    var t = try TestClient.init(std.testing.io, gpa);
+    defer t.deinit();
+    // Two directories through one slot. The first READDIR (xid 101) gets one entry of the first directory and no eof,
+    // so it needs a second READDIR; the reply to the next one (xid 102) is a record the client cannot read, and the
+    // new session it then tries is refused.
+    var w: xdr.Writer = .{ .gpa = gpa };
+    defer w.deinit();
+    try TestClient.readdirReply(&w, 101, 0, &.{"half"}, false);
+    try w.word(16); // a record mark without the last-fragment bit: error.Fragmented
+    try t.reply(w.list.items);
+
+    const dirs = [_]Fh{ try Fh.from("a"), try Fh.from("b") };
+    var out: [2][]Entry = undefined;
+    var errs: [2]?anyerror = undefined;
+    try t.c.listManyWithErrors(gpa, &dirs, &out, &errs);
+    for (out, errs) |o, e| {
+        try std.testing.expectEqual(@as(usize, 0), o.len);
+        try std.testing.expectEqual(@as(?anyerror, error.ConnectionRefused), e);
+        Client.freeEntries(gpa, o);
+    }
+    try std.testing.expect(t.c.dead);
+
+    // The next call finds the connection given up and cannot make a session either; listMany returns that error with
+    // out written all the same.
+    out = undefined;
+    try std.testing.expectError(error.ConnectionRefused, t.c.listMany(gpa, &dirs, &out));
+    for (out) |o| try std.testing.expectEqual(@as(usize, 0), o.len);
+}
+
+test "a directory that fails after some of its entries arrived is empty, and the rest of the batch is listed" {
+    const gpa = std.testing.allocator;
+    var t = try TestClient.init(std.testing.io, gpa);
+    defer t.deinit();
+    // The first directory's first READDIR (xid 101) gets one entry and no eof; the second directory is listed whole
+    // (xid 102); the first directory's second READDIR (xid 103) fails with NFS4ERR_BAD_COOKIE.
+    var w: xdr.Writer = .{ .gpa = gpa };
+    defer w.deinit();
+    try TestClient.readdirReply(&w, 101, 0, &.{"half"}, false);
+    try TestClient.readdirReply(&w, 102, 0, &.{"whole"}, true);
+    try TestClient.readdirReply(&w, 103, 10003, &.{}, false);
+    try t.reply(w.list.items);
+
+    const dirs = [_]Fh{ try Fh.from("a"), try Fh.from("b") };
+    var out: [2][]Entry = undefined;
+    var errs: [2]?anyerror = undefined;
+    try t.c.listManyWithErrors(gpa, &dirs, &out, &errs);
+    defer for (out) |o| Client.freeEntries(gpa, o);
+    try std.testing.expectEqual(@as(?anyerror, error.NfsError), errs[0]);
+    try std.testing.expectEqual(@as(usize, 0), out[0].len);
+    try std.testing.expectEqual(@as(?anyerror, null), errs[1]);
+    try std.testing.expectEqual(@as(usize, 1), out[1].len);
+    try std.testing.expectEqualStrings("whole", out[1][0].name);
+    try std.testing.expect(!t.c.dead);
 }
 
 test "status names" {

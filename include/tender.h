@@ -51,10 +51,11 @@ int tender_lookup(tender_client *c, const tender_fh *base /* NULL = root */, con
 int tender_stat(tender_client *c, const tender_fh *fh, tender_entry *out); /* name is "" */
 
 int tender_listdir(tender_client *c, const tender_fh *dir, tender_entry **out, uint32_t *count);
-/* Lists several directories with every READDIR in flight at once. out[i]/counts[i] get dirs[i]'s entries;
- * a directory the server refused gets NULL, 0 and its code in codes[i]. Returns 0, or the first non-zero code.
- * When the batch itself fails (timeout, connection, session lost twice), it returns that code and every codes[i]
- * stays 0 with out[i] NULL: check the return value before the codes. Free each out[i] with tender_free_entries. */
+/* Lists several directories with every READDIR in flight at once. out[i]/counts[i] get dirs[i]'s entries and codes[i] 0;
+ * a directory that could not be listed gets NULL, 0 and its code in codes[i]. Returns 0, or the first non-zero code.
+ * When the call fails as a whole (no reply within timeout_ms -6, the connection -3 or the session -5 lost again on the
+ * new session, no memory -4), every codes[i] gets that code and every out[i] is NULL, so the codes alone say which
+ * directories were listed. Free each out[i] with tender_free_entries. */
 int tender_listmany(tender_client *c, const tender_fh *dirs, uint32_t n, tender_entry **out, uint32_t *counts, int *codes);
 void tender_free_entries(tender_entry *entries, uint32_t count);
 /* Accessors for FFI users that would rather not lay out tender_entry themselves. */

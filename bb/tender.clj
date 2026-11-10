@@ -139,7 +139,9 @@
 (defn list-dirs
   "The entries of several directory handles, every READDIR in flight at once
   across the session's slots. Returns a vector the length of dirs: the
-  entries of each, or an ExceptionInfo for a directory the server refused."
+  entries of each, or an ExceptionInfo for a directory that could not be
+  listed. That is one the server refused, or every directory of a batch that
+  failed as a whole, such as one the server stopped answering (:rc -6)."
   [conn dirs]
   (if (empty? dirs)
     []
@@ -183,8 +185,9 @@
 (defn walk
   "Every regular file below dir, level by level with every directory of a
   level listed in one batch, as {:path :size :mtime :fh}. Names starting
-  with a dot are skipped, files and directories alike. Directories the
-  server refused are reported under :unread in the metadata, by path."
+  with a dot are skipped, files and directories alike. Directories that
+  could not be listed, refused or in a level the server stopped answering,
+  are reported under :unread in the metadata as [path message]."
   ([conn] (walk conn (root conn) ""))
   ([conn dir prefix]
    (loop [dirs [[prefix dir]] files [] unread []]

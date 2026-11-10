@@ -133,23 +133,27 @@ export fn tender_listdir(c: *Client, dir: *const CFh, out: *?[*]CEntry, count: *
 }
 
 /// Lists several directories with every READDIR in flight at once. For each dirs[i], out[i] gets its entries
-/// and counts[i] their number; a directory the server refused gets NULL, 0 and its code in codes[i] (0 = ok).
-/// Returns 0 when every directory was listed, else the first non-zero code. When the batch itself fails, that code is
-/// returned and every codes[i] stays 0 with out[i] NULL. Free each out[i] with tender_free_entries.
+/// and counts[i] their number, with codes[i] 0; a directory that could not be listed gets NULL, 0 and its code.
+/// Returns 0 when every directory was listed, else the first non-zero code. A call that fails as a whole (no reply
+/// within timeout_ms, the connection or the session lost again on the new session, no memory) puts its code in every
+/// codes[i] and returns it, so a caller that reads only the codes never takes an unlisted directory for an empty one.
+/// Free each out[i] with tender_free_entries.
 export fn tender_listmany(c: *Client, dirs: [*]const CFh, n: u32, out: [*]?[*]CEntry, counts: [*]u32, codes: [*]c_int) c_int {
     for (0..n) |i| {
         out[i] = null;
         counts[i] = 0;
         codes[i] = 0;
     }
-    const fhs = gpa.alloc(tender.Fh, n) catch return -4;
+    const fhs = gpa.alloc(tender.Fh, n) catch return failEvery(codes, n, -4);
     defer gpa.free(fhs);
-    for (0..n) |i| fhs[i] = dirs[i].to() orelse return -4;
-    const lists = gpa.alloc([]tender.Entry, n) catch return -4;
+    for (0..n) |i| fhs[i] = dirs[i].to() orelse return failEvery(codes, n, -4);
+    const lists = gpa.alloc([]tender.Entry, n) catch return failEvery(codes, n, -4);
     defer gpa.free(lists);
-    const errs = gpa.alloc(?anyerror, n) catch return -4;
+    const errs = gpa.alloc(?anyerror, n) catch return failEvery(codes, n, -4);
     defer gpa.free(errs);
-    c.listManyWithErrors(gpa, fhs, lists, errs) catch |e| return code(e);
+    // A batch that failed as a whole comes back as every directory's error in errs; only OutOfMemory is returned, and
+    // then every lists[i] is empty, so there is nothing to free.
+    c.listManyWithErrors(gpa, fhs, lists, errs) catch |e| return failEvery(codes, n, code(e));
     var first: c_int = 0;
     for (0..n) |i| {
         const entries = lists[i];
@@ -181,6 +185,13 @@ export fn tender_listmany(c: *Client, dirs: [*]const CFh, n: u32, out: [*]?[*]CE
         counts[i] = @intCast(entries.len);
     }
     return first;
+}
+
+/// Puts rc in every codes[i] and returns it, for a tender_listmany that gave up before listing anything: codes[i] 0
+/// means listed, and none of these directories was.
+fn failEvery(codes: [*]c_int, n: u32, rc: c_int) c_int {
+    for (0..n) |i| codes[i] = rc;
+    return rc;
 }
 
 export fn tender_free_entries(entries: ?[*]CEntry, count: u32) void {
@@ -264,4 +275,30 @@ export fn tender_lease(c: *Client) u32 {
 }
 export fn tender_version() [*:0]const u8 {
     return tender.version;
+}
+
+test "a listmany that fails as a whole puts its code in every codes[i]" {
+    // A client whose connection was given up, against a port nobody listens on any more: the batch cannot make the
+    // new session it needs, which fails every directory with -3.
+    const t_io = std.testing.io;
+    const any = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try any.listen(t_io, .{});
+    const addr = server.socket.address;
+    server.deinit(t_io);
+    var seqids: [1]u32 = .{0};
+    const c = try std.testing.allocator.create(Client);
+    defer std.testing.allocator.destroy(c);
+    c.* = .{ .io = t_io, .gpa = std.testing.allocator, .opts = .{}, .addr = addr, .host = &.{}, .xid = 1, .seqids = &seqids, .dead = true };
+
+    var dirs: [3]CFh = undefined;
+    for (&dirs) |*d| d.* = CFh.from(try tender.Fh.from("d"));
+    var out: [3]?[*]CEntry = undefined;
+    var counts: [3]u32 = undefined;
+    var codes: [3]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, -3), tender_listmany(c, &dirs, dirs.len, &out, &counts, &codes));
+    for (out, counts, codes) |o, n, rc| {
+        try std.testing.expect(o == null);
+        try std.testing.expectEqual(@as(u32, 0), n);
+        try std.testing.expectEqual(@as(c_int, -3), rc);
+    }
 }

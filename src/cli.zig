@@ -117,14 +117,16 @@ fn run(io: std.Io, gpa: std.mem.Allocator, c: *tender.Client, command: []const u
             for (level.items, 0..) |n, i| fhs[i] = n.fh;
             const lists = try gpa.alloc([]tender.Entry, level.items.len);
             defer gpa.free(lists);
-            c.listMany(gpa, fhs, lists) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                unread += 1;
-            };
+            const errs = try gpa.alloc(?anyerror, level.items.len);
+            defer gpa.free(errs);
+            // Every list is written, empty for a directory that failed, also when the whole batch did (a stalled
+            // server fails every directory of the level), so each failure is one unread directory.
+            try c.listManyWithErrors(gpa, fhs, lists, errs);
             compounds += level.items.len;
             var next: std.ArrayList(Named) = .empty;
-            for (level.items, lists) |n, entries| {
+            for (level.items, lists, errs) |n, entries, err| {
                 defer tender.Client.freeEntries(gpa, entries);
+                if (err != null) unread += 1;
                 for (entries) |e| {
                     if (e.attrs.rdattr_error != 0) continue;
                     if (std.mem.startsWith(u8, e.name, ".")) continue;

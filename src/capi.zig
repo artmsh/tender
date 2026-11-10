@@ -60,7 +60,7 @@ fn code(err: anyerror) c_int {
 
 var hostname_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
 
-/// owner may be NULL ("tender"). timeout_ms 0 waits forever. keep_alive != 0 starts the lease thread. auth_sys != 0 sends AUTH_SYS with this process's uid and gid.
+/// owner may be NULL ("tender"); it is the compound tag, and the identity is the owner plus a suffix of this connection's own, so connections may share it. timeout_ms 0 waits forever. keep_alive != 0 starts the lease thread. auth_sys != 0 sends AUTH_SYS with this process's uid and gid.
 export fn tender_connect(host: [*:0]const u8, port: u16, owner: ?[*:0]const u8, timeout_ms: u32, keep_alive: c_int, auth_sys: c_int) ?*Client {
     const opts: tender.Options = .{
         .owner = if (owner) |o| std.mem.span(o) else "tender",

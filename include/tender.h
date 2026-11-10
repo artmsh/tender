@@ -36,7 +36,8 @@ typedef struct {
     tender_fh fh;
 } tender_entry;
 
-/* owner may be NULL ("tender"); it is the EXCHANGE_ID owner and the tag on every compound.
+/* owner may be NULL ("tender"); it is the tag on every compound, which the server logs. The EXCHANGE_ID identity is
+ * the owner plus a suffix drawn for each connection, so connections that share an owner do not end each other's sessions.
  * timeout_ms 0 waits forever; it bounds every reply, not the TCP connect itself. keep_alive != 0 starts a thread that renews the lease.
  * auth_sys != 0 sends AUTH_SYS with this process's uid and gid; 0 sends AUTH_NONE. */
 tender_client *tender_connect(const char *host, uint16_t port, const char *owner, uint32_t timeout_ms, int keep_alive, int auth_sys);

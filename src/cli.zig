@@ -1,4 +1,4 @@
-//! tender ls|stat|cat|walk nfs://host[:port]/path [--owner NAME] [--timeout MS] [--sys] [--port N] [-v]
+//! tender ls|stat|cat|walk nfs://host[:port]/path [--owner NAME] [--identity ID|drawn|auto] [--timeout MS] [--sys] [--port N] [-v]
 const std = @import("std");
 const tender = @import("tender");
 
@@ -8,7 +8,11 @@ const usage =
     \\  stat    the attributes of one file or directory
     \\  cat     write the file to stdout
     \\  walk    list every directory below the path, all of a level at once, and print counts
-    \\options: --port N (2049)  --owner NAME (tender)  --timeout MS (10000)  --sys (AUTH_SYS)  --print (walk: every path)  -v (session log)
+    \\options: --port N (2049)  --owner NAME (tender)  --timeout MS (10000)  --sys (AUTH_SYS)  --print (walk: every path)
+    \\         --identity ID (a fixed EXCHANGE_ID identity; `drawn` for one drawn per run; default `auto`:
+    \\           NAME/<host id>/<slot>, its lock directory $TENDER_LOCK_DIR, $XDG_RUNTIME_DIR/tender, $TMPDIR/tender-<uid>
+    \\           or /tmp/tender-<uid>)
+    \\         -v (session log, the identity among it)
     \\
 ;
 
@@ -38,6 +42,14 @@ pub fn main(init: std.process.Init) !void {
         } else if (k + 1 < args.len and std.mem.eql(u8, a, "--owner")) {
             k += 1;
             opts.owner = args[k];
+        } else if (k + 1 < args.len and std.mem.eql(u8, a, "--identity")) {
+            k += 1;
+            opts.identity = if (std.mem.eql(u8, args[k], "drawn"))
+                .drawn
+            else if (std.mem.eql(u8, args[k], "auto"))
+                .auto
+            else
+                .{ .fixed = args[k] };
         } else if (k + 1 < args.len and std.mem.eql(u8, a, "--timeout")) {
             k += 1;
             opts.timeout_ms = try std.fmt.parseInt(u32, args[k], 10);
@@ -53,6 +65,13 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("not an nfs:// url: {s}\n", .{url_arg});
         std.process.exit(2);
     };
+    // Turned away before connect, so that a mistyped command leaves no client behind on the server.
+    for ([_][]const u8{ "ls", "stat", "cat", "walk" }) |known| {
+        if (std.mem.eql(u8, command, known)) break;
+    } else {
+        std.debug.print("unknown command {s}\n{s}", .{ command, usage });
+        std.process.exit(2);
+    }
 
     const t0 = std.Io.Clock.Timestamp.now(io, .awake);
     const c = tender.Client.connect(io, gpa, url.host, url.port, opts) catch |err| {
@@ -65,6 +84,10 @@ pub fn main(init: std.process.Init) !void {
         if (c.last_status != 0) {
             std.debug.print("tender: {s} {s}: {s} (NFS4ERR {d} {s})\n", .{ command, url_arg, @errorName(err), c.last_status, tender.statusName(c.last_status) });
         } else std.debug.print("tender: {s} {s}: {s}\n", .{ command, url_arg, @errorName(err) });
+        // exit skips the deferred close. A run that left without DESTROY_CLIENTID would hold its client record until
+        // the next run took its slot or the lease ran out, and barge has only so many; with a drawn identity, until
+        // the lease ran out.
+        c.close();
         std.process.exit(1);
     };
 }
@@ -117,14 +140,16 @@ fn run(io: std.Io, gpa: std.mem.Allocator, c: *tender.Client, command: []const u
             for (level.items, 0..) |n, i| fhs[i] = n.fh;
             const lists = try gpa.alloc([]tender.Entry, level.items.len);
             defer gpa.free(lists);
-            c.listMany(gpa, fhs, lists) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                unread += 1;
-            };
+            const errs = try gpa.alloc(?anyerror, level.items.len);
+            defer gpa.free(errs);
+            // Every list is written, empty for a directory that failed, also when the whole batch did (a stalled
+            // server fails every directory of the level), so each failure is one unread directory.
+            try c.listManyWithErrors(gpa, fhs, lists, errs);
             compounds += level.items.len;
             var next: std.ArrayList(Named) = .empty;
-            for (level.items, lists) |n, entries| {
+            for (level.items, lists, errs) |n, entries, err| {
                 defer tender.Client.freeEntries(gpa, entries);
+                if (err != null) unread += 1;
                 for (entries) |e| {
                     if (e.attrs.rdattr_error != 0) continue;
                     if (std.mem.startsWith(u8, e.name, ".")) continue;

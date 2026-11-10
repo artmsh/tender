@@ -16,7 +16,9 @@
               (throw (ex-info "libtender not found: zig build in ~/projects/tender, or set TENDER_LIB" {}))))))
 
 (ffi/defcfn ^:private c-connect       {:library lib} "tender_connect"        [:string :uint16 :string :uint32 :int :int] :pointer)
+(ffi/defcfn ^:private c-connect-as    {:library lib} "tender_connect_as"     [:string :uint16 :string :string :uint32 :int :int] :pointer)
 (ffi/defcfn ^:private c-connect-error {:library lib} "tender_connect_error"  [] :string)
+(ffi/defcfn ^:private c-identity      {:library lib} "tender_identity"       [:pointer] :string)
 (ffi/defcfn ^:private c-close         {:library lib} "tender_close"          [:pointer] :void)
 (ffi/defcfn ^:private c-root          {:library lib} "tender_root"           [:pointer :pointer] :int)
 (ffi/defcfn ^:private c-lookup        {:library lib} "tender_lookup"         [:pointer :pointer :string :pointer] :int)
@@ -74,15 +76,32 @@
 
 (defn connect
   "A session with the server at nfs://host[:port]/. Options: :timeout ms
-  (10000; 0 waits forever), :owner (\"tender\"), :keep-alive? (false),
-  :auth-sys? (false: AUTH_NONE), :port default when the URL has none (2049)."
+  (10000; 0 waits forever; it bounds the TCP connect too), :owner
+  (\"tender\", the tag the server logs and the first part of the
+  identity), :identity (a fixed EXCHANGE_ID identity, sent as it is; two
+  live connections with one end each other's sessions. Without it the
+  identity is owner/host id/slot, a slot no other live connection of the
+  owner on this machine holds and that a run after one ended without
+  close! takes back, so connections may share an owner and a restarted
+  pool replaces its own records on the server; TENDER_LOCK_DIR names the
+  directory of the slot locks), :keep-alive? (false), :auth-sys? (false:
+  AUTH_NONE), :port default when the URL has none (2049). The map it
+  returns carries the :identity sent."
   ([url] (connect url {}))
-  ([url {:keys [timeout owner keep-alive? auth-sys? port] :or {timeout 10000 owner "tender" keep-alive? false auth-sys? false port 2049}}]
+  ([url {:keys [timeout owner identity keep-alive? auth-sys? port] :or {timeout 10000 owner "tender" keep-alive? false auth-sys? false port 2049}}]
+   (when-not (or (nil? identity) (string? identity))
+     ;; libtender has no entry for a drawn identity, and anything but a string would reach C as garbage.
+     (throw (ex-info (str ":identity is a fixed identity, a string; without it the identity is automatic, got " (pr-str identity))
+                     {:identity identity})))
    (let [{:keys [host] p :port path :path} (parse url port)
-         ptr (c-connect host p owner timeout (if keep-alive? 1 0) (if auth-sys? 1 0))]
+         ka  (if keep-alive? 1 0)
+         sys (if auth-sys? 1 0)
+         ptr (if identity
+               (c-connect-as host p owner identity timeout ka sys)
+               (c-connect host p owner timeout ka sys))]
      (when (ffi/null? ptr)
        (throw (java.io.IOException. (str url ": " (c-connect-error)))))
-     {:ptr ptr :url url :host (str host ":" p) :path path :timeout timeout
+     {:ptr ptr :url url :host (str host ":" p) :path path :timeout timeout :identity (c-identity ptr)
       :slots (c-slots ptr) :max-response (c-max-response ptr) :lease (c-lease ptr)})))
 
 (defn close! [conn] (c-close (:ptr conn)))
@@ -139,7 +158,9 @@
 (defn list-dirs
   "The entries of several directory handles, every READDIR in flight at once
   across the session's slots. Returns a vector the length of dirs: the
-  entries of each, or an ExceptionInfo for a directory the server refused."
+  entries of each, or an ExceptionInfo for a directory that could not be
+  listed. That is one the server refused, or every directory of a batch that
+  failed as a whole, such as one the server stopped answering (:rc -6)."
   [conn dirs]
   (if (empty? dirs)
     []
@@ -183,8 +204,9 @@
 (defn walk
   "Every regular file below dir, level by level with every directory of a
   level listed in one batch, as {:path :size :mtime :fh}. Names starting
-  with a dot are skipped, files and directories alike. Directories the
-  server refused are reported under :unread in the metadata, by path."
+  with a dot are skipped, files and directories alike. Directories that
+  could not be listed, refused or in a level the server stopped answering,
+  are reported under :unread in the metadata as [path message]."
   ([conn] (walk conn (root conn) ""))
   ([conn dir prefix]
    (loop [dirs [[prefix dir]] files [] unread []]

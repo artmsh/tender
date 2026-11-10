@@ -25,6 +25,7 @@ pub const Entry = client.Entry;
 pub const ReadResult = client.ReadResult;
 pub const Auth = client.Auth;
 pub const Options = client.Options;
+pub const Identity = client.Identity;
 pub const Error = client.Error;
 pub const Url = client.Url;
 pub const parseUrl = client.parseUrl;

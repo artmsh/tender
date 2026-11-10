@@ -3,9 +3,10 @@
 //! that can call C. Every function that fails returns a negative code and
 //! leaves the NFS status, when there is one, in tender_last_status.
 //!
-//! Return codes: 0 ok, -1 NFS error (see tender_last_status), -2 not found,
+//! Return codes: 0 ok, -1 NFS error (see tender_last_status), a reply that could not be decoded, or READs that stopped
+//! short of the file's end without saying so, -2 not found,
 //! -3 connection lost, -4 out of memory or bad argument, -5 session lost
-//! twice over, -6 no reply within timeout_ms (the next call makes a new session).
+//! twice over, -6 no connection or no reply within timeout_ms (the next call makes a new session).
 const std = @import("std");
 const tender = @import("root.zig");
 const Client = tender.Client;
@@ -53,17 +54,32 @@ fn code(err: anyerror) c_int {
         error.OutOfMemory, error.BadHandle => -4,
         error.SessionLost => -5,
         error.Timeout => -6,
-        error.NfsError, error.AccessDenied, error.NotDirectory, error.StaleHandle, error.UnknownAttribute, error.ShortReply, error.UnexpectedOp => -1,
+        error.NfsError, error.AccessDenied, error.NotDirectory, error.StaleHandle, error.UnknownAttribute, error.ShortReply, error.UnexpectedOp, error.IncompleteRead => -1,
         else => -3, // the connection: refused, reset, closed, or a reply that was not RPC
     };
 }
 
 var hostname_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
 
-/// owner may be NULL ("tender"). timeout_ms 0 waits forever. keep_alive != 0 starts the lease thread. auth_sys != 0 sends AUTH_SYS with this process's uid and gid.
+/// owner may be NULL ("tender"); it is the compound tag and the first part of the identity, which is automatic:
+/// `<owner>/<host id>/<slot>`, with a slot that no other live client of the owner on this machine holds and that a run
+/// after one killed without tender_close takes back, so clients may share an owner and a restart replaces the records
+/// its last run left. Its lock directory is $TENDER_LOCK_DIR, $XDG_RUNTIME_DIR/tender, $TMPDIR/tender-<uid> or
+/// /tmp/tender-<uid>, the first that is set; where that cannot be used the identity is drawn per client instead.
+/// timeout_ms bounds the TCP connect and every reply; 0 waits forever, and a connect as long as the OS allows.
+/// keep_alive != 0 starts the lease thread. auth_sys != 0 sends AUTH_SYS with this process's uid and gid.
 export fn tender_connect(host: [*:0]const u8, port: u16, owner: ?[*:0]const u8, timeout_ms: u32, keep_alive: c_int, auth_sys: c_int) ?*Client {
+    return tender_connect_as(host, port, owner, null, timeout_ms, keep_alive, auth_sys);
+}
+
+/// tender_connect with a fixed EXCHANGE_ID identity, sent as it is; NULL makes the automatic one, as tender_connect
+/// does. For a client that names itself, such as one TV that keeps a name of its own. Two live clients with one fixed
+/// identity end each other's sessions. A new function rather than a seventh argument, so that bindings of
+/// tender_connect keep working.
+export fn tender_connect_as(host: [*:0]const u8, port: u16, owner: ?[*:0]const u8, identity: ?[*:0]const u8, timeout_ms: u32, keep_alive: c_int, auth_sys: c_int) ?*Client {
     const opts: tender.Options = .{
         .owner = if (owner) |o| std.mem.span(o) else "tender",
+        .identity = if (identity) |i| .{ .fixed = std.mem.span(i) } else .auto,
         .timeout_ms = timeout_ms,
         .auth = if (auth_sys != 0) tender.Auth.current(&hostname_buf) else .none,
     };
@@ -75,10 +91,18 @@ export fn tender_connect(host: [*:0]const u8, port: u16, owner: ?[*:0]const u8, 
     return c;
 }
 
+/// The identity the client sends in EXCHANGE_ID, NUL-terminated, valid until tender_close: `<owner>/<host id>/<slot>`
+/// when automatic, `<owner>/<16 hex digits>` when it had to be drawn, or the fixed one.
+export fn tender_identity(c: *Client) [*:0]const u8 {
+    return c.identity_buf[0..c.identity_len :0].ptr;
+}
+
 var connect_error: [:0]const u8 = "";
 
 /// Why the last tender_connect in this process returned NULL: a Zig error name such as ConnectionRefused,
-/// ConnectionLost (no answer within timeout_ms) or UnknownHostName. "" when none has failed.
+/// Timeout (no connection or no answer within timeout_ms), ConnectionLost (closed during the handshake) or ParseFailed
+/// (a host that is not a numeric IPv4 or IPv6 address: there is no name lookup).
+/// "" when none has failed.
 export fn tender_connect_error() [*:0]const u8 {
     return connect_error.ptr;
 }
@@ -132,22 +156,28 @@ export fn tender_listdir(c: *Client, dir: *const CFh, out: *?[*]CEntry, count: *
 }
 
 /// Lists several directories with every READDIR in flight at once. For each dirs[i], out[i] gets its entries
-/// and counts[i] their number; a directory the server refused gets NULL, 0 and its code in codes[i] (0 = ok).
-/// Returns 0 when every directory was listed, else the first non-zero code. Free each out[i] with tender_free_entries.
+/// and counts[i] their number, with codes[i] 0; a directory that could not be listed gets NULL, 0 and its code.
+/// Returns 0 when every directory was listed, else the first non-zero code. A call that fails as a whole puts its code
+/// in every codes[i] and returns it, so a caller that reads only the codes never takes an unlisted directory for an
+/// empty one: -6 for no connection or no reply within timeout_ms, -3 for a connection lost again or not made at all,
+/// -5 for a session lost again, -1 for a new session the server refused or a reply that matched no request, -4 for no
+/// memory. Free each out[i] with tender_free_entries.
 export fn tender_listmany(c: *Client, dirs: [*]const CFh, n: u32, out: [*]?[*]CEntry, counts: [*]u32, codes: [*]c_int) c_int {
     for (0..n) |i| {
         out[i] = null;
         counts[i] = 0;
         codes[i] = 0;
     }
-    const fhs = gpa.alloc(tender.Fh, n) catch return -4;
+    const fhs = gpa.alloc(tender.Fh, n) catch return failEvery(codes, n, -4);
     defer gpa.free(fhs);
-    for (0..n) |i| fhs[i] = dirs[i].to() orelse return -4;
-    const lists = gpa.alloc([]tender.Entry, n) catch return -4;
+    for (0..n) |i| fhs[i] = dirs[i].to() orelse return failEvery(codes, n, -4);
+    const lists = gpa.alloc([]tender.Entry, n) catch return failEvery(codes, n, -4);
     defer gpa.free(lists);
-    const errs = gpa.alloc(?anyerror, n) catch return -4;
+    const errs = gpa.alloc(?anyerror, n) catch return failEvery(codes, n, -4);
     defer gpa.free(errs);
-    c.listManyWithErrors(gpa, fhs, lists, errs) catch |e| return code(e);
+    // A batch that failed as a whole comes back as every directory's error in errs; only OutOfMemory is returned, and
+    // then every lists[i] is empty, so there is nothing to free.
+    c.listManyWithErrors(gpa, fhs, lists, errs) catch |e| return failEvery(codes, n, code(e));
     var first: c_int = 0;
     for (0..n) |i| {
         const entries = lists[i];
@@ -181,6 +211,13 @@ export fn tender_listmany(c: *Client, dirs: [*]const CFh, n: u32, out: [*]?[*]CE
     return first;
 }
 
+/// Puts rc in every codes[i] and returns it, for a tender_listmany that gave up before listing anything: codes[i] 0
+/// means listed, and none of these directories was.
+fn failEvery(codes: [*]c_int, n: u32, rc: c_int) c_int {
+    for (0..n) |i| codes[i] = rc;
+    return rc;
+}
+
 export fn tender_free_entries(entries: ?[*]CEntry, count: u32) void {
     const arr = (entries orelse return)[0..count];
     for (arr) |e| gpa.free(e.name[0..e.name_len :0]);
@@ -209,7 +246,8 @@ export fn tender_entry_fh(entries: [*]const CEntry, i: u32, out: *CFh) void {
     out.* = entries[i].fh;
 }
 
-/// The whole file name in dir. size_hint < 0 means unknown. *out is freed with tender_free.
+/// The whole file name in dir, to the end the server reports. size_hint < 0 means unknown; either way it only plans the
+/// READs, and *len is the file's length as read. *out is freed with tender_free.
 export fn tender_read(c: *Client, dir: *const CFh, name: [*:0]const u8, size_hint: i64, out: *?[*]u8, len: *u64) c_int {
     const d = dir.to() orelse return -4;
     const size: ?u64 = if (size_hint < 0) null else @intCast(size_hint);
@@ -227,7 +265,9 @@ export fn tender_read_path(c: *Client, path: [*:0]const u8, out: *?[*]u8, len: *
     return 0;
 }
 
-/// Up to len bytes of fh at offset in one READ; *eof set when that reached the end. *out is freed with tender_free.
+/// Up to len bytes of fh at offset in one READ; *eof set when that reached the end. Fewer bytes without *eof (one READ
+/// carries at most chunk and what the granted reply holds, and a server may return less): ask again from offset plus
+/// *out_len. *out is freed with tender_free.
 export fn tender_read_range(c: *Client, fh: *const CFh, offset: u64, len: u32, out: *?[*]u8, out_len: *u64, eof: *c_int) c_int {
     const f = fh.to() orelse return -4;
     var at_end = false;
@@ -262,4 +302,30 @@ export fn tender_lease(c: *Client) u32 {
 }
 export fn tender_version() [*:0]const u8 {
     return tender.version;
+}
+
+test "a listmany that fails as a whole puts its code in every codes[i]" {
+    // A client whose connection was given up, against a port nobody listens on any more: the batch cannot make the
+    // new session it needs, which fails every directory with -3.
+    const t_io = std.testing.io;
+    const any = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try any.listen(t_io, .{});
+    const addr = server.socket.address;
+    server.deinit(t_io);
+    var seqids: [1]u32 = .{0};
+    const c = try std.testing.allocator.create(Client);
+    defer std.testing.allocator.destroy(c);
+    c.* = .{ .io = t_io, .gpa = std.testing.allocator, .opts = .{ .slots = 1 }, .addr = addr, .host = &.{}, .xid = 1, .seqids = &seqids, .dead = true };
+
+    var dirs: [3]CFh = undefined;
+    for (&dirs) |*d| d.* = CFh.from(try tender.Fh.from("d"));
+    var out: [3]?[*]CEntry = undefined;
+    var counts: [3]u32 = undefined;
+    var codes: [3]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, -3), tender_listmany(c, &dirs, dirs.len, &out, &counts, &codes));
+    for (out, counts, codes) |o, n, rc| {
+        try std.testing.expect(o == null);
+        try std.testing.expectEqual(@as(u32, 0), n);
+        try std.testing.expectEqual(@as(c_int, -3), rc);
+    }
 }

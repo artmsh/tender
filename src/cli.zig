@@ -53,6 +53,13 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("not an nfs:// url: {s}\n", .{url_arg});
         std.process.exit(2);
     };
+    // Turned away before connect, so that a mistyped command leaves no client behind on the server.
+    for ([_][]const u8{ "ls", "stat", "cat", "walk" }) |known| {
+        if (std.mem.eql(u8, command, known)) break;
+    } else {
+        std.debug.print("unknown command {s}\n{s}", .{ command, usage });
+        std.process.exit(2);
+    }
 
     const t0 = std.Io.Clock.Timestamp.now(io, .awake);
     const c = tender.Client.connect(io, gpa, url.host, url.port, opts) catch |err| {
@@ -65,6 +72,9 @@ pub fn main(init: std.process.Init) !void {
         if (c.last_status != 0) {
             std.debug.print("tender: {s} {s}: {s} (NFS4ERR {d} {s})\n", .{ command, url_arg, @errorName(err), c.last_status, tender.statusName(c.last_status) });
         } else std.debug.print("tender: {s} {s}: {s}\n", .{ command, url_arg, @errorName(err) });
+        // exit skips the deferred close. Every run is a client of its own to the server, so one that left without
+        // DESTROY_CLIENTID would hold a client record until its lease ran out, and barge has only so many.
+        c.close();
         std.process.exit(1);
     };
 }

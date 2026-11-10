@@ -131,20 +131,47 @@ pub const Auth = union(enum) {
     }
 };
 
+/// What a client tells the server it is: the co_ownerid of EXCHANGE_ID. RFC 8881 §18.35 makes it the client's
+/// identity, and a second EXCHANGE_ID with the same one and a new verifier is that client restarting (§18.35.4 case 5),
+/// on which the server ends the earlier session. An identity therefore has to be unique among the clients that are
+/// alive, or they end each other's sessions with NFS4ERR_BADSESSION, and is best stable across a restart, or every
+/// process that ends without close (killed, crashed) leaves its client record on the server until the lease runs out
+/// and the next run cannot take it over; barge before c3bdaf4 keeps 8 records and refuses the ninth client with
+/// NFS4ERR_RESOURCE.
+pub const Identity = union(enum) {
+    /// `<owner>/<host id>/<slot>`, both stable and unique among live clients: the default. The host id is 16 hex digits
+    /// kept in the file `host-id` of the lock directory (Options.lock_dir), written once with a random value, so that
+    /// machines whose host names collide, such as two TVs, still differ. The slot is the lowest n for which the Client
+    /// takes an exclusive lock (flock) on `<owner>.<n>.lock` there, held until close, across reconnects. The operating
+    /// system drops a dead process's locks, so a program run again takes back the same slots in the same order and its
+    /// EXCHANGE_IDs replace the records its last run left, while two live clients of one owner on one machine never
+    /// hold one slot. Where that cannot be done (no usable directory, no locks, no environment without libc, all 1024
+    /// slots taken) the identity is drawn instead and the log (Options.log) says why.
+    auto,
+    /// `<owner>/<16 hex digits drawn when the Client connects>`: unique without any file, never sent again, so a
+    /// process that ends without close leaves its record to expire with the lease.
+    drawn,
+    /// Sent as it is, up to opaque_limit bytes, for a client that names itself, such as one TV that keeps a name across
+    /// reboots. Two live clients with one fixed identity end each other's sessions, so it must name one client.
+    fixed: []const u8,
+};
+
 pub const Options = struct {
-    /// A name for the client: the tag on every compound, sent as it is, which the server shows in its log. It is not the
-    /// client's identity to the server: EXCHANGE_ID sends the owner plus a suffix drawn for each Client (`identity`), so
-    /// clients that share a name, in one process, in several, or on several machines, do not end each other's sessions.
+    /// A name for the client: the tag on every compound, sent as it is, which the server shows in its log, and the
+    /// first part of an automatic or drawn identity. Clients may share it, in one process, in several, or on several
+    /// machines: the rest of the identity tells them apart.
     owner: []const u8 = "tender",
-    /// A fixed EXCHANGE_ID identity, sent as it is (up to opaque_limit bytes) in place of the owner and a drawn suffix.
-    /// A drawn identity is new for every Client, so a process that ends without close, killed or crashed, leaves its
-    /// client record on the server until the lease runs out, and the next run cannot take it over; barge before c3bdaf4
-    /// keeps 8 records, so a pool of six connections restarted twice within a lease is refused NFS4ERR_RESOURCE. A
-    /// program that runs as one instance under a name it keeps, such as one connection of a pool or one TV, passes a
-    /// fixed identity instead, and its next run is that client restarting (RFC 8881 §18.35.4 case 5), which replaces the
-    /// old record. Two live clients with one fixed identity end each other's sessions, so it must name one connection
-    /// on one machine.
-    identity: ?[]const u8 = null,
+    /// The EXCHANGE_ID identity; see Identity. An automatic one (the default) falls back to a drawn one when it cannot be had.
+    identity: Identity = .auto,
+    /// Where an automatic identity keeps its host id and slot locks, made with mode 0700 if absent. null takes the
+    /// first of these that is set: $TENDER_LOCK_DIR, $XDG_RUNTIME_DIR/tender, $TMPDIR/tender-<uid>, and otherwise
+    /// /tmp/tender-<uid>. A directory that is set but cannot be used gives a drawn identity rather than the next one, so
+    /// that every process with the same environment looks in the same place; so does one that others may write to,
+    /// which would let them take or share a slot. A runtime directory rather than one in the home: the identity only
+    /// has to outlive a process within one boot, and records from before a reboot expire with their lease. Without
+    /// libc the environment cannot be read, and a program that does not link it passes lock_dir (from
+    /// std.process.Init's environ_map, say) to have an automatic identity. Read only by connect.
+    lock_dir: ?[]const u8 = null,
     auth: Auth = .none,
     /// 1 for NFSv4.1, 2 for NFSv4.2. Nothing this client sends differs between them.
     minor: u32 = 2,
@@ -158,8 +185,9 @@ pub const Options = struct {
     /// running it as a concurrent task of the Io, so with an Io that cannot run one it too waits as long as the OS allows.
     timeout_ms: u32 = 10_000,
     /// Send RECLAIM_COMPLETE after CREATE_SESSION. A client that never OPENs or LOCKs does not owe one (§18.51), and some servers write a record to disk when they get it.
-    /// Every Client has an identity of its own, so a server that keeps such a record per client (barge#6) keeps one for every
-    /// connection ever made, none of which will come back to reclaim anything: leave this off unless the server demands it.
+    /// A server that keeps such a record per client identity (barge#6) keeps one for every drawn identity ever sent and
+    /// one for every slot an automatic identity has used, none of which will come back to reclaim anything: leave this
+    /// off unless the server demands it.
     reclaim_complete: bool = false,
     /// Print one line per session event to stderr.
     log: bool = false,
@@ -191,17 +219,205 @@ fn identitySuffix(io: Io, salt: usize) error{Canceled}!u64 {
     return suffix;
 }
 
-/// The longest identity tender draws: 128 bytes, the most a co_ownerid may be for barge before f767d48, which refuses a
-/// longer one with NFS4ERR_RESOURCE. The owner in a drawn identity is there for a person reading the server's state and
-/// the suffix is what makes it unique, so the owner is cut short rather than the connect refused.
-const drawn_identity_limit = 128;
+/// The longest identity tender makes, drawn or automatic: 128 bytes, the most a co_ownerid may be for barge before
+/// f767d48, which refuses a longer one with NFS4ERR_RESOURCE. The owner in it is there for a person reading the server's
+/// state and the rest is what makes it unique, so the owner is cut short rather than the connect refused.
+const identity_limit = 128;
 
-/// A co_ownerid: `<owner>/<suffix in 16 hex digits>`, the owner cut short where the whole would pass drawn_identity_limit.
-/// The cut may split a UTF-8 sequence; co_ownerid is opaque, and the tag keeps the owner whole.
-fn formatIdentity(buf: *[opaque_limit]u8, owner: []const u8, suffix: u64) []u8 {
+/// A drawn co_ownerid: `<owner>/<suffix in 16 hex digits>`, the owner cut short where the whole would pass
+/// identity_limit. The cut may split a UTF-8 sequence; co_ownerid is opaque, and the tag keeps the owner whole.
+fn formatIdentity(buf: []u8, owner: []const u8, suffix: u64) []u8 {
     const tail = "/".len + 16;
-    const name = owner[0..@min(owner.len, drawn_identity_limit - tail)];
+    const name = owner[0..@min(owner.len, identity_limit - tail)];
     return std.fmt.bufPrint(buf, "{s}/{x:0>16}", .{ name, suffix }) catch unreachable;
+}
+
+/// How many slots an automatic identity tries before it gives up and draws one: more clients of one owner than a
+/// machine runs at once, and few enough that the slot needs at most 4 digits.
+const slot_limit = 1024;
+
+/// The longest owner an automatic identity keeps: identity_limit less "/", the 16 hex digits of the host id, "/" and
+/// the 4 digits of the highest slot. The cut is the same for every slot and the lock files are named after what is
+/// left, so two owners alike in their first 106 bytes share one set of slots and never send one identity.
+const auto_owner_limit = identity_limit - ("/".len + 16 + "/".len + 4);
+
+fn autoOwner(owner: []const u8) []const u8 {
+    return owner[0..@min(owner.len, auto_owner_limit)];
+}
+
+/// An automatic co_ownerid: `<owner>/<host id in 16 hex digits>/<slot>`, the owner already cut by autoOwner.
+fn formatAutoIdentity(buf: []u8, owner_part: []const u8, host_id: u64, slot: u16) []u8 {
+    std.debug.assert(owner_part.len <= auto_owner_limit and slot < slot_limit);
+    return std.fmt.bufPrint(buf, "{s}/{x:0>16}/{d}", .{ owner_part, host_id, slot }) catch unreachable;
+}
+
+const lock_name_max = 2 * auto_owner_limit + ".1023.lock".len;
+
+/// The lock file of one slot: `<owner>.<slot>.lock`, the owner as it is when it is a plain file name (letters,
+/// digits, `-`, `_` and `.`) and in hex otherwise, at most 222 bytes. Owners whose names coincide here, such as `61`
+/// and `a` in hex, only share one set of slots, which keeps them apart all the same.
+fn lockName(buf: *[lock_name_max]u8, owner_part: []const u8, slot: u16) []u8 {
+    const plain = owner_part.len > 0 and for (owner_part) |ch| {
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.')) break false;
+    } else true;
+    if (plain) return std.fmt.bufPrint(buf, "{s}.{d}.lock", .{ owner_part, slot }) catch unreachable;
+    return std.fmt.bufPrint(buf, "{x}.{d}.lock", .{ owner_part, slot }) catch unreachable;
+}
+
+/// A variable of the environment, null when it is unset or empty. Reading the environment needs libc: a library has
+/// no other way to it, since Zig hands it to main only.
+fn getenv(comptime name: [:0]const u8) ?[]const u8 {
+    if (!builtin.link_libc) unreachable;
+    const value = std.mem.span(std.c.getenv(name) orelse return null);
+    return if (value.len == 0) null else value;
+}
+
+/// The effective uid, for a lock directory in a /tmp that other users share; null where there is none to be had.
+fn userId() ?u32 {
+    if (builtin.os.tag == .windows) return null;
+    if (builtin.link_libc) return @intCast(std.c.geteuid());
+    if (builtin.os.tag == .linux) return std.os.linux.geteuid();
+    return null;
+}
+
+/// Where Options.lock_dir and the environment put the lock directory, and which of them did, for the log.
+const LockDir = struct { path: []const u8, from: []const u8 };
+
+/// The lock directory: `explicit` if given, else the first of $TENDER_LOCK_DIR, $XDG_RUNTIME_DIR/tender and
+/// $TMPDIR/tender-<uid> that is set, else /tmp/tender-<uid>; a path that has to be put together is written into buf.
+fn lockDir(buf: []u8, explicit: ?[]const u8) error{ EnvironmentUnreadable, NameTooLong }!LockDir {
+    if (explicit) |path| return .{ .path = path, .from = "Options.lock_dir" };
+    if (!builtin.link_libc) return error.EnvironmentUnreadable;
+    if (getenv("TENDER_LOCK_DIR")) |path| return .{ .path = path, .from = "TENDER_LOCK_DIR" };
+    if (getenv("XDG_RUNTIME_DIR")) |run| {
+        const path = std.fmt.bufPrint(buf, "{s}/tender", .{std.mem.trimEnd(u8, run, "/")}) catch return error.NameTooLong;
+        return .{ .path = path, .from = "XDG_RUNTIME_DIR" };
+    }
+    const tmp = getenv("TMPDIR");
+    const base = std.mem.trimEnd(u8, tmp orelse "/tmp", "/");
+    const path = if (userId()) |uid|
+        std.fmt.bufPrint(buf, "{s}/tender-{d}", .{ base, uid }) catch return error.NameTooLong
+    else
+        std.fmt.bufPrint(buf, "{s}/tender", .{base}) catch return error.NameTooLong;
+    return .{ .path = path, .from = if (tmp != null) "TMPDIR" else "/tmp" };
+}
+
+/// The host id in `dir`, written there first if it is not: 64 bits from identitySuffix's source.
+fn hostId(io: Io, dir: Io.Dir) !u64 {
+    if (readHostId(io, dir)) |id| return id else |err| if (err != error.FileNotFound) return err;
+    return publishHostId(io, dir, try identitySuffix(io, @intFromPtr(&dir)));
+}
+
+/// The host id in the file `host-id`: exactly 16 hex digits, a newline aside. Anything else is refused rather than
+/// replaced, because live clients may be using the one that is there.
+fn readHostId(io: Io, dir: Io.Dir) !u64 {
+    var buf: [64]u8 = undefined;
+    const text = std.mem.trim(u8, try dir.readFile(io, "host-id", &buf), " \t\r\n");
+    if (text.len != 16) return error.MalformedHostId;
+    for (text) |ch| if (!std.ascii.isHex(ch)) return error.MalformedHostId;
+    return std.fmt.parseInt(u64, text, 16) catch unreachable;
+}
+
+/// Makes `id` the host id unless another process got there first, and returns the one that is in place. The file is
+/// written under a name of its own and then linked to `host-id`, which fails if the name is taken, so a reader never
+/// sees half a file and of two processes that race, the second reads the first's. A rename that does not replace
+/// stands in for the link on a file system without hard links.
+fn publishHostId(io: Io, dir: Io.Dir, id: u64) !u64 {
+    var name_buf: ["host-id..tmp".len + 16]u8 = undefined;
+    const tmp = std.fmt.bufPrint(&name_buf, "host-id.{x:0>16}.tmp", .{id}) catch unreachable;
+    var text: [17]u8 = undefined;
+    _ = std.fmt.bufPrint(&text, "{x:0>16}\n", .{id}) catch unreachable;
+    try dir.writeFile(io, .{ .sub_path = tmp, .data = &text, .flags = .{ .exclusive = true, .permissions = .fromMode(0o600) } });
+    defer dir.deleteFile(io, tmp) catch {};
+    dir.hardLink(tmp, dir, "host-id", io, .{}) catch |err| switch (err) {
+        error.PathAlreadyExists => return readHostId(io, dir),
+        error.Canceled => return error.Canceled,
+        else => dir.renamePreserve(tmp, dir, "host-id", io) catch |e| switch (e) {
+            error.PathAlreadyExists => return readHostId(io, dir),
+            else => return e,
+        },
+    };
+    return id;
+}
+
+/// The lowest slot of `owner_part` whose lock file this Client can lock, opened and locked. Each try opens the file
+/// anew, and flock belongs to the open file, not the process, so a second Client in this process is refused the
+/// slots the first holds just as another process would be. Files are never removed: a file unlinked while another
+/// process has it open would let two processes lock two files under one name.
+fn takeSlot(io: Io, dir: Io.Dir, owner_part: []const u8) !struct { file: Io.File, slot: u16 } {
+    var name_buf: [lock_name_max]u8 = undefined;
+    for (0..slot_limit) |n| {
+        const slot: u16 = @intCast(n);
+        const file = try openLockFile(io, dir, lockName(&name_buf, owner_part, slot));
+        const locked = file.tryLock(io, .exclusive) catch |err| {
+            file.close(io);
+            return err;
+        };
+        if (locked) return .{ .file = file, .slot = slot };
+        file.close(io);
+    }
+    return error.NoFreeSlot;
+}
+
+/// A lock file, made if absent. macOS (APFS) now and then answers an open that creates a file with ENOENT while other
+/// processes create and remove names in the same directory, which is what several clients starting at once in a new
+/// lock directory do: 16 of 1,600 such opens failed in a C reproduction, and none of 2,400 with a second try. A few
+/// tries stand between that and a drawn identity; a directory that is really gone fails every one.
+fn openLockFile(io: Io, dir: Io.Dir, name: []const u8) !Io.File {
+    var tries: u8 = 0;
+    while (true) {
+        return dir.createFile(io, name, .{ .truncate = false, .permissions = .fromMode(0o600) }) catch |err| {
+            tries += 1;
+            if (err == error.FileNotFound and tries < 8) continue;
+            return err;
+        };
+    }
+}
+
+/// The identity connect settles on, written into the buffer it was given, and for an automatic one the open lock
+/// file that holds its slot, or the reason it was drawn instead.
+const Chosen = struct {
+    identity: []const u8,
+    lock: ?Io.File = null,
+    slot: u16 = 0,
+    dir: ?LockDir = null,
+    fallback: ?anyerror = null,
+};
+
+/// Makes the identity of `want` into `buf` (opaque_limit + 1 bytes, for the NUL the C ABI reads). An automatic one
+/// that cannot be had is drawn, with the reason in `fallback`; only a cancelation fails the call.
+fn chooseIdentity(io: Io, buf: []u8, path_buf: []u8, owner: []const u8, want: Identity, lock_dir: ?[]const u8) error{Canceled}!Chosen {
+    switch (want) {
+        .fixed => |fixed| {
+            const n = @min(fixed.len, opaque_limit);
+            @memcpy(buf[0..n], fixed[0..n]);
+            return .{ .identity = buf[0..n] };
+        },
+        .drawn => return .{ .identity = formatIdentity(buf, owner, try identitySuffix(io, @intFromPtr(buf.ptr))) },
+        .auto => {
+            const where = lockDir(path_buf, lock_dir) catch |err| {
+                return .{ .identity = formatIdentity(buf, owner, try identitySuffix(io, @intFromPtr(buf.ptr))), .fallback = err };
+            };
+            const owner_part = autoOwner(owner);
+            const held = holdSlot(io, where.path, owner_part) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                return .{ .identity = formatIdentity(buf, owner, try identitySuffix(io, @intFromPtr(buf.ptr))), .dir = where, .fallback = err };
+            };
+            return .{ .identity = formatAutoIdentity(buf, owner_part, held.host_id, held.slot), .lock = held.file, .slot = held.slot, .dir = where };
+        },
+    }
+}
+
+/// Opens the lock directory, making it with mode 0700 if absent, and takes the host id and a slot in it. A directory
+/// that others may write to is refused: they could take every slot, or remove a lock file and let two clients lock
+/// one name.
+fn holdSlot(io: Io, path: []const u8, owner_part: []const u8) !struct { file: Io.File, host_id: u64, slot: u16 } {
+    var dir = try Io.Dir.cwd().createDirPathOpen(io, path, .{ .permissions = .fromMode(0o700) });
+    defer dir.close(io);
+    if ((try dir.stat(io)).permissions.toMode() & 0o022 != 0) return error.WritableByOthers;
+    const host_id = try hostId(io, dir);
+    const taken = try takeSlot(io, dir, owner_part);
+    return .{ .file = taken.file, .host_id = host_id, .slot = taken.slot };
 }
 
 pub const Error = error{
@@ -267,12 +483,14 @@ pub const Client = struct {
     host: []u8,
     /// Our copy of opts.owner, the compound tag: a caller may free theirs after connect (babashka.ffi does).
     owner: []u8 = &.{},
-    /// The EXCHANGE_ID co_ownerid, `<owner>/<16 hex digits>` drawn once in connect, or opts.identity copied, and kept
-    /// for the life of the Client. The verifier changes with every open, so a reopen is this client restarting and
-    /// replaces its own dead session (RFC 8881 §18.35.4 case 5); no other client, in this process or another, has a
-    /// drawn identity to end it with.
-    identity_buf: [opaque_limit]u8 = undefined,
+    /// The EXCHANGE_ID co_ownerid (see Identity), made in connect and kept for the life of the Client, with a NUL after
+    /// it for the C ABI. The verifier changes with every open, so a reopen is this client restarting and replaces its
+    /// own dead session (RFC 8881 §18.35.4 case 5); no other live client has an automatic or drawn identity to end it with.
+    identity_buf: [opaque_limit + 1]u8 = undefined,
     identity_len: u16 = 0,
+    /// The lock file of an automatic identity's slot, open and locked from connect to close, across reconnects, so that
+    /// no other client takes the slot while this one may still send its identity.
+    slot_lock: ?Io.File = null,
     /// Whether `stream` holds an open socket, so a connection is never closed twice.
     stream_open: bool = false,
     /// How many times this connection has died, and whether the last death was a timeout: a reply, or a connect, that
@@ -323,8 +541,9 @@ pub const Client = struct {
     }
 
     /// Connect and make a session: EXCHANGE_ID, CREATE_SESSION, and a GETATTR of the root for lease_time. A session lost
-    /// during this handshake is not tried again: no other client has a drawn identity, so only the server can have
-    /// dropped it, and a caller is better told so than made to wait a second handshake.
+    /// during this handshake is not tried again: no other live client has an automatic or drawn identity, and a fixed
+    /// one is the caller's to keep unique, so only the server can have dropped it, and a caller is better told so than
+    /// made to wait a second handshake.
     pub fn connect(io: Io, gpa: std.mem.Allocator, host: []const u8, port: u16, opts: Options) !*Client {
         const c = try gpa.create(Client);
         errdefer gpa.destroy(c);
@@ -340,21 +559,39 @@ pub const Client = struct {
         errdefer gpa.free(c.host);
         errdefer gpa.free(c.owner);
         c.opts.owner = c.owner;
-        if (opts.identity) |fixed| {
-            const n = @min(fixed.len, opaque_limit);
-            @memcpy(c.identity_buf[0..n], fixed[0..n]);
-            c.identity_len = @intCast(n);
-        } else c.identity_len = @intCast(formatIdentity(&c.identity_buf, c.owner, try identitySuffix(io, @intFromPtr(c))).len);
-        c.opts.identity = if (opts.identity != null) c.identity() else null; // the caller's copy may be freed, as the owner's may
+        var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const chosen = try chooseIdentity(io, &c.identity_buf, &path_buf, c.owner, opts.identity, opts.lock_dir);
+        c.identity_len = @intCast(chosen.identity.len);
+        c.identity_buf[c.identity_len] = 0;
+        c.slot_lock = chosen.lock;
+        errdefer c.releaseSlot();
+        // The caller's copies may be freed, as the owner's may; lock_dir is read only here.
+        if (opts.identity == .fixed) c.opts.identity = .{ .fixed = c.identity() };
+        c.opts.lock_dir = null;
+        if (chosen.fallback) |err| {
+            if (chosen.dir) |d|
+                c.log("identity {s}, drawn: the lock directory {s} (from {s}) cannot be used: {s}", .{ c.identity(), d.path, d.from, @errorName(err) })
+            else
+                c.log("identity {s}, drawn: no lock directory: {s}{s}", .{ c.identity(), @errorName(err), if (err == error.EnvironmentUnreadable) " (no libc to read it with; pass Options.lock_dir)" else "" });
+        } else if (chosen.lock != null) c.log("identity {s}: slot {d} in {s} (from {s})", .{ c.identity(), chosen.slot, chosen.dir.?.path, chosen.dir.?.from });
         c.seqids = try gpa.alloc(u32, opts.slots);
         errdefer gpa.free(c.seqids);
         try c.open();
         return c;
     }
 
-    /// The co_ownerid this Client sends in EXCHANGE_ID: `<owner>/<16 hex digits>`, or the fixed identity it was given.
+    /// The co_ownerid this Client sends in EXCHANGE_ID: `<owner>/<host id>/<slot>` when automatic, `<owner>/<16 hex
+    /// digits>` when drawn, or the fixed identity it was given.
     pub fn identity(c: *const Client) []const u8 {
         return c.identity_buf[0..c.identity_len];
+    }
+
+    /// Gives the slot of an automatic identity up: unlocked, then closed, so that it is free even if a fork shares the file.
+    fn releaseSlot(c: *Client) void {
+        const file = c.slot_lock orelse return;
+        file.unlock(c.io);
+        file.close(c.io);
+        c.slot_lock = null;
     }
 
     fn log(c: *Client, comptime fmt: []const u8, args: anytype) void {
@@ -391,9 +628,10 @@ pub const Client = struct {
         try rep.next(c, .exchange_id);
         c.clientid = try rep.r.hyper();
         // From here the server keeps a client record for this identity. A handshake that fails past this point gives it
-        // back, as close does, while the connection still answers: a drawn identity is never sent again, so its record
-        // would otherwise hold one of the server's places (barge before c3bdaf4 has 8) until the lease ran out. After a
-        // timeout or a lost connection the connection is dead and there is nobody to tell.
+        // back, as close does, while the connection still answers: a drawn identity is never sent again, and an
+        // automatic one only when its slot is next taken, so its record would otherwise hold one of the server's places
+        // (barge before c3bdaf4 has 8) until then or until the lease ran out. After a timeout or a lost connection the
+        // connection is dead and there is nobody to tell.
         var session_made = false;
         errdefer if (!c.dead) c.goodbye(session_made);
         const sequence = try rep.r.word();
@@ -524,7 +762,8 @@ pub const Client = struct {
         try c.open();
     }
 
-    /// DESTROY_SESSION, DESTROY_CLIENTID, close: leave no lease for the server to wait out. Frees the client.
+    /// DESTROY_SESSION, DESTROY_CLIENTID, close: leave no lease for the server to wait out. Then gives up the slot of an
+    /// automatic identity, once the keep-alive thread, which may reconnect, has stopped. Frees the client.
     pub fn close(c: *Client) void {
         c.stop.store(true, .release);
         c.mutex.lockUncancelable(c.io);
@@ -534,6 +773,7 @@ pub const Client = struct {
         c.dead = true;
         c.mutex.unlock(c.io);
         if (c.keep_alive) |t| t.join();
+        c.releaseSlot();
         c.gpa.free(c.seqids);
         c.gpa.free(c.host);
         c.gpa.free(c.owner);
@@ -1616,13 +1856,13 @@ test "a directory that fails after some of its entries arrived is empty, and the
     try std.testing.expect(!t.c.dead);
 }
 
-test "an identity is the owner and 16 hex digits, the owner cut so that the whole fits in 128 bytes" {
-    var buf: [opaque_limit]u8 = undefined;
+test "a drawn identity is the owner and 16 hex digits, the owner cut so that the whole fits in 128 bytes" {
+    var buf: [opaque_limit + 1]u8 = undefined;
     try std.testing.expectEqualStrings("vitrine/00000000deadbeef", formatIdentity(&buf, "vitrine", 0xdeadbeef));
     try std.testing.expectEqualStrings("/ffffffffffffffff", formatIdentity(&buf, "", std.math.maxInt(u64)));
     const long: [2000]u8 = @splat('x');
     const id = formatIdentity(&buf, &long, 1);
-    try std.testing.expectEqual(@as(usize, drawn_identity_limit), id.len);
+    try std.testing.expectEqual(@as(usize, identity_limit), id.len);
     try std.testing.expectStringStartsWith(id, "xxxxxxxx");
     try std.testing.expectStringEndsWith(id, "x/0000000000000001");
     // The longest owner kept whole: 111 bytes and the 17 of the suffix are barge 0ef82fa's 128.
@@ -1634,6 +1874,142 @@ test "identities drawn one after another differ, with a random source and withou
     try std.testing.expect(try identitySuffix(std.testing.io, 0) != try identitySuffix(std.testing.io, 0));
     // Io.failing has no entropy and no clock, so only the count of draws can tell these two apart.
     try std.testing.expect(try identitySuffix(Io.failing, 0) != try identitySuffix(Io.failing, 0));
+}
+
+test "an automatic identity is the owner, the host id and the slot, the owner cut the same at every slot" {
+    var buf: [opaque_limit + 1]u8 = undefined;
+    try std.testing.expectEqualStrings("vitrine/00000000deadbeef/0", formatAutoIdentity(&buf, autoOwner("vitrine"), 0xdeadbeef, 0));
+    try std.testing.expectEqualStrings("vitrine/ffffffffffffffff/1023", formatAutoIdentity(&buf, autoOwner("vitrine"), std.math.maxInt(u64), 1023));
+    const long: [2000]u8 = @splat('x');
+    // 106 bytes of owner, whatever the slot: owners alike that far lock the same files, so they get different slots.
+    try std.testing.expectEqual(@as(usize, 106), autoOwner(&long).len);
+    try std.testing.expectEqual(@as(usize, identity_limit), formatAutoIdentity(&buf, autoOwner(&long), 1, 1023).len);
+    try std.testing.expectEqual(@as(usize, identity_limit - 3), formatAutoIdentity(&buf, autoOwner(&long), 1, 0).len);
+    try std.testing.expectEqualStrings(autoOwner(&long), autoOwner(long[0..106]));
+    try std.testing.expectStringEndsWith(formatAutoIdentity(&buf, autoOwner(&long), 1, 1000), "x/0000000000000001/1000");
+}
+
+test "a lock file is named after the owner, in hex when the owner is not a plain file name" {
+    var buf: [lock_name_max]u8 = undefined;
+    try std.testing.expectEqualStrings("vitrine-0.3.lock", lockName(&buf, "vitrine-0", 3));
+    try std.testing.expectEqualStrings("6120622f.0.lock", lockName(&buf, "a b/", 0));
+    try std.testing.expectEqualStrings(".7.lock", lockName(&buf, "", 7));
+    const long: [2000]u8 = @splat(0xff);
+    try std.testing.expectEqual(@as(usize, 222), lockName(&buf, autoOwner(&long), 1023).len);
+}
+
+/// The path of `sub` below a test's tmp dir, relative to the working directory as the tmp dir is.
+fn tmpPath(buf: []u8, tmp: *const std.testing.TmpDir, sub: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, sub }) catch unreachable;
+}
+
+fn releaseChosen(io: Io, chosen: Chosen) void {
+    if (chosen.lock) |f| {
+        f.unlock(io);
+        f.close(io);
+    }
+}
+
+test "two clients in one process take slots 0 and 1, and the next after slot 0 is given up takes 0 again" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    const dir = tmpPath(&path_buf, &tmp, "locks");
+    var scratch: [Io.Dir.max_path_bytes]u8 = undefined;
+    var b0: [opaque_limit + 1]u8 = undefined;
+    var b1: [opaque_limit + 1]u8 = undefined;
+    var b2: [opaque_limit + 1]u8 = undefined;
+
+    const first = try chooseIdentity(io, &b0, &scratch, "pool", .auto, dir);
+    try std.testing.expectEqual(@as(?anyerror, null), first.fallback);
+    try std.testing.expectEqual(@as(u16, 0), first.slot);
+    const second = try chooseIdentity(io, &b1, &scratch, "pool", .auto, dir);
+    defer releaseChosen(io, second);
+    try std.testing.expectEqual(@as(?anyerror, null), second.fallback);
+    try std.testing.expectEqual(@as(u16, 1), second.slot);
+    // One host, two slots: the identities differ only in the slot.
+    try std.testing.expectStringEndsWith(first.identity, "/0");
+    try std.testing.expectStringEndsWith(second.identity, "/1");
+    try std.testing.expectEqualStrings(first.identity[0 .. first.identity.len - 1], second.identity[0 .. second.identity.len - 1]);
+    // Another owner has slots of its own.
+    const other = try chooseIdentity(io, &b2, &scratch, "other", .auto, dir);
+    try std.testing.expectEqual(@as(u16, 0), other.slot);
+    releaseChosen(io, other);
+
+    releaseChosen(io, first);
+    const again = try chooseIdentity(io, &b2, &scratch, "pool", .auto, dir);
+    defer releaseChosen(io, again);
+    try std.testing.expectEqual(@as(u16, 0), again.slot);
+    try std.testing.expectEqualStrings(first.identity, again.identity);
+
+    // The directory was made for this user alone.
+    var made = try Io.Dir.cwd().openDir(io, dir, .{});
+    defer made.close(io);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), (try made.stat(io)).permissions.toMode() & 0o777);
+}
+
+test "the host id is written once, read back after, and a second writer takes the first's" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const id = try hostId(io, tmp.dir);
+    var buf: [64]u8 = undefined;
+    var text: [17]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&text, "{x:0>16}\n", .{id}), try tmp.dir.readFile(io, "host-id", &buf));
+    try std.testing.expectEqual(id, try hostId(io, tmp.dir));
+    // A process that lost the race to write it gets the one that is there, and leaves no file of its own behind.
+    try std.testing.expectEqual(id, try publishHostId(io, tmp.dir, id +% 1));
+    var it = tmp.dir.iterate();
+    var names: usize = 0;
+    while (try it.next(io)) |entry| : (names += 1) try std.testing.expectEqualStrings("host-id", entry.name);
+    try std.testing.expectEqual(@as(usize, 1), names);
+
+    // One that is not 16 hex digits is refused, not replaced.
+    try tmp.dir.writeFile(io, .{ .sub_path = "host-id", .data = "00000000000_0001\n" });
+    try std.testing.expectError(error.MalformedHostId, hostId(io, tmp.dir));
+    try tmp.dir.writeFile(io, .{ .sub_path = "host-id", .data = "  00000000000000aB\n" });
+    try std.testing.expectEqual(@as(u64, 0xab), try hostId(io, tmp.dir));
+}
+
+test "an automatic identity that cannot be had is drawn, and says why" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    var scratch: [Io.Dir.max_path_bytes]u8 = undefined;
+    var buf: [opaque_limit + 1]u8 = undefined;
+
+    // Below a file: no directory can be made there, whoever runs the test.
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "" });
+    var chosen = try chooseIdentity(io, &buf, &scratch, "tv", .auto, tmpPath(&path_buf, &tmp, "file/locks"));
+    try std.testing.expectEqual(@as(?anyerror, error.NotDir), chosen.fallback);
+    try std.testing.expect(chosen.lock == null);
+    try std.testing.expectEqualStrings("Options.lock_dir", chosen.dir.?.from);
+    try std.testing.expectEqual(@as(usize, "tv/".len + 16), chosen.identity.len);
+    try std.testing.expectStringStartsWith(chosen.identity, "tv/");
+
+    // A directory others may write to.
+    try tmp.dir.createDir(io, "shared", .default_dir);
+    try tmp.dir.setFilePermissions(io, "shared", .fromMode(0o777), .{});
+    chosen = try chooseIdentity(io, &buf, &scratch, "tv", .auto, tmpPath(&path_buf, &tmp, "shared"));
+    try std.testing.expectEqual(@as(?anyerror, error.WritableByOthers), chosen.fallback);
+
+    // A directory this user may not write to; root may, so it is not checked as root.
+    if (userId() != 0) {
+        try tmp.dir.createDir(io, "ro", .fromMode(0o500));
+        defer tmp.dir.setFilePermissions(io, "ro", .fromMode(0o700), .{}) catch {};
+        chosen = try chooseIdentity(io, &buf, &scratch, "tv", .auto, tmpPath(&path_buf, &tmp, "ro"));
+        try std.testing.expectEqual(@as(?anyerror, error.AccessDenied), chosen.fallback);
+        try std.testing.expect(chosen.lock == null);
+    }
+
+    // Asked for, the other two kinds need no directory at all.
+    chosen = try chooseIdentity(io, &buf, &scratch, "tv", .drawn, null);
+    try std.testing.expectEqual(@as(?anyerror, null), chosen.fallback);
+    try std.testing.expectEqual(@as(usize, "tv/".len + 16), chosen.identity.len);
+    chosen = try chooseIdentity(io, &buf, &scratch, "tv", .{ .fixed = "living-room" }, null);
+    try std.testing.expectEqualStrings("living-room", chosen.identity);
 }
 
 /// One record: an RPC reply to the COMPOUND of xid, whose `count` results are `results`, already encoded, with the

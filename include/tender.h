@@ -37,19 +37,26 @@ typedef struct {
     tender_fh fh;
 } tender_entry;
 
-/* owner may be NULL ("tender"); it is the tag on every compound, which the server logs. The EXCHANGE_ID identity is
- * the owner plus a suffix drawn once per tender_client and kept across its reconnects, so clients that share an owner
- * do not end each other's sessions.
+/* owner may be NULL ("tender"); it is the tag on every compound, which the server logs, and the first part of the
+ * EXCHANGE_ID identity. The identity is automatic: owner/<host id>/<slot>, where the host id is 16 hex digits kept in
+ * the lock directory and the slot is the lowest n whose lock file (owner.n.lock) this tender_client could lock, held
+ * until tender_close. Clients that share an owner on one machine get different slots, so they do not end each other's
+ * sessions, and the locks of a process that dies go with it, so its next run takes the same slots back and replaces
+ * the records it left on the server instead of leaving them until the lease runs out. The lock directory is
+ * $TENDER_LOCK_DIR, else $XDG_RUNTIME_DIR/tender, else $TMPDIR/tender-<uid>, else /tmp/tender-<uid>, made with mode
+ * 0700; where the first of these that is set cannot be used, the identity is drawn per client instead
+ * (owner/<16 random hex digits>), which a restart cannot take back.
  * timeout_ms bounds the TCP connect and every reply; 0 waits forever, and a connect as long as the OS allows.
  * keep_alive != 0 starts a thread that renews the lease.
  * auth_sys != 0 sends AUTH_SYS with this process's uid and gid; 0 sends AUTH_NONE. */
 tender_client *tender_connect(const char *host, uint16_t port, const char *owner, uint32_t timeout_ms, int keep_alive, int auth_sys);
-/* tender_connect with a fixed EXCHANGE_ID identity (up to 1024 bytes), sent as it is in place of the owner and a drawn
- * suffix; NULL draws one. For a program that runs as one instance under a name it keeps, such as one connection of a
- * pool or one TV: a run after one that ended without tender_close is then that client restarting and replaces its
- * record on the server, where a drawn identity leaves the old record until its lease runs out (barge before c3bdaf4
- * keeps 8). Two live clients with one identity end each other's sessions, so it must name one connection on one machine. */
+/* tender_connect with a fixed EXCHANGE_ID identity (up to 1024 bytes), sent as it is; NULL makes the automatic one,
+ * as tender_connect does. For a client that names itself, such as one TV that keeps a name of its own. Two live
+ * clients with one fixed identity end each other's sessions, so it must name one client. */
 tender_client *tender_connect_as(const char *host, uint16_t port, const char *owner, const char *identity, uint32_t timeout_ms, int keep_alive, int auth_sys);
+/* The identity the client sends, valid until tender_close: owner/<host id>/<slot>, owner/<16 hex digits> when it had
+ * to be drawn, or the fixed one. */
+const char *tender_identity(tender_client *c);
 /* Why the last tender_connect in this process returned NULL: an error name such as "ConnectionRefused",
  * "Timeout" (no connection or no answer within timeout_ms), "ConnectionLost" (closed during the handshake) or "ParseFailed"
  * (a host that is not a numeric IPv4 or IPv6 address: there is no name lookup); "" when none has failed.

@@ -61,24 +61,25 @@ fn code(err: anyerror) c_int {
 
 var hostname_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
 
-/// owner may be NULL ("tender"); it is the compound tag, and the identity is the owner plus a suffix drawn once per
-/// client and kept across its reconnects, so clients may share an owner. timeout_ms bounds the TCP connect and every
-/// reply; 0 waits forever, and a connect as long as the OS allows. keep_alive != 0 starts the lease thread. auth_sys != 0
-/// sends AUTH_SYS with this process's uid and gid.
+/// owner may be NULL ("tender"); it is the compound tag and the first part of the identity, which is automatic:
+/// `<owner>/<host id>/<slot>`, with a slot that no other live client of the owner on this machine holds and that a run
+/// after one killed without tender_close takes back, so clients may share an owner and a restart replaces the records
+/// its last run left. Its lock directory is $TENDER_LOCK_DIR, $XDG_RUNTIME_DIR/tender, $TMPDIR/tender-<uid> or
+/// /tmp/tender-<uid>, the first that is set; where that cannot be used the identity is drawn per client instead.
+/// timeout_ms bounds the TCP connect and every reply; 0 waits forever, and a connect as long as the OS allows.
+/// keep_alive != 0 starts the lease thread. auth_sys != 0 sends AUTH_SYS with this process's uid and gid.
 export fn tender_connect(host: [*:0]const u8, port: u16, owner: ?[*:0]const u8, timeout_ms: u32, keep_alive: c_int, auth_sys: c_int) ?*Client {
     return tender_connect_as(host, port, owner, null, timeout_ms, keep_alive, auth_sys);
 }
 
-/// tender_connect with a fixed EXCHANGE_ID identity, sent as it is in place of the owner and a drawn suffix; NULL draws
-/// one, as tender_connect does. For a program that runs as one instance under a name it keeps, such as one connection
-/// of a pool or one TV, so that a run after one that ended without tender_close is that client restarting and replaces
-/// its record on the server, where a drawn identity leaves the old record to expire with its lease. Two live clients
-/// with one identity end each other's sessions. A new function rather than a seventh argument, so that bindings of
+/// tender_connect with a fixed EXCHANGE_ID identity, sent as it is; NULL makes the automatic one, as tender_connect
+/// does. For a client that names itself, such as one TV that keeps a name of its own. Two live clients with one fixed
+/// identity end each other's sessions. A new function rather than a seventh argument, so that bindings of
 /// tender_connect keep working.
 export fn tender_connect_as(host: [*:0]const u8, port: u16, owner: ?[*:0]const u8, identity: ?[*:0]const u8, timeout_ms: u32, keep_alive: c_int, auth_sys: c_int) ?*Client {
     const opts: tender.Options = .{
         .owner = if (owner) |o| std.mem.span(o) else "tender",
-        .identity = if (identity) |i| std.mem.span(i) else null,
+        .identity = if (identity) |i| .{ .fixed = std.mem.span(i) } else .auto,
         .timeout_ms = timeout_ms,
         .auth = if (auth_sys != 0) tender.Auth.current(&hostname_buf) else .none,
     };
@@ -88,6 +89,12 @@ export fn tender_connect_as(host: [*:0]const u8, port: u16, owner: ?[*:0]const u
     };
     if (keep_alive != 0) c.startKeepAlive() catch {};
     return c;
+}
+
+/// The identity the client sends in EXCHANGE_ID, NUL-terminated, valid until tender_close: `<owner>/<host id>/<slot>`
+/// when automatic, `<owner>/<16 hex digits>` when it had to be drawn, or the fixed one.
+export fn tender_identity(c: *Client) [*:0]const u8 {
+    return c.identity_buf[0..c.identity_len :0].ptr;
 }
 
 var connect_error: [:0]const u8 = "";

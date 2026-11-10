@@ -1,4 +1,4 @@
-//! tender ls|stat|cat|walk nfs://host[:port]/path [--owner NAME] [--identity ID] [--timeout MS] [--sys] [--port N] [-v]
+//! tender ls|stat|cat|walk nfs://host[:port]/path [--owner NAME] [--identity ID|drawn|auto] [--timeout MS] [--sys] [--port N] [-v]
 const std = @import("std");
 const tender = @import("tender");
 
@@ -8,8 +8,11 @@ const usage =
     \\  stat    the attributes of one file or directory
     \\  cat     write the file to stdout
     \\  walk    list every directory below the path, all of a level at once, and print counts
-    \\options: --port N (2049)  --owner NAME (tender)  --identity ID (fixed EXCHANGE_ID identity)  --timeout MS (10000)
-    \\         --sys (AUTH_SYS)  --print (walk: every path)  -v (session log)
+    \\options: --port N (2049)  --owner NAME (tender)  --timeout MS (10000)  --sys (AUTH_SYS)  --print (walk: every path)
+    \\         --identity ID (a fixed EXCHANGE_ID identity; `drawn` for one drawn per run; default `auto`:
+    \\           NAME/<host id>/<slot>, its lock directory $TENDER_LOCK_DIR, $XDG_RUNTIME_DIR/tender, $TMPDIR/tender-<uid>
+    \\           or /tmp/tender-<uid>)
+    \\         -v (session log, the identity among it)
     \\
 ;
 
@@ -41,7 +44,12 @@ pub fn main(init: std.process.Init) !void {
             opts.owner = args[k];
         } else if (k + 1 < args.len and std.mem.eql(u8, a, "--identity")) {
             k += 1;
-            opts.identity = args[k];
+            opts.identity = if (std.mem.eql(u8, args[k], "drawn"))
+                .drawn
+            else if (std.mem.eql(u8, args[k], "auto"))
+                .auto
+            else
+                .{ .fixed = args[k] };
         } else if (k + 1 < args.len and std.mem.eql(u8, a, "--timeout")) {
             k += 1;
             opts.timeout_ms = try std.fmt.parseInt(u32, args[k], 10);
@@ -76,8 +84,9 @@ pub fn main(init: std.process.Init) !void {
         if (c.last_status != 0) {
             std.debug.print("tender: {s} {s}: {s} (NFS4ERR {d} {s})\n", .{ command, url_arg, @errorName(err), c.last_status, tender.statusName(c.last_status) });
         } else std.debug.print("tender: {s} {s}: {s}\n", .{ command, url_arg, @errorName(err) });
-        // exit skips the deferred close. Every run is a client of its own to the server, so one that left without
-        // DESTROY_CLIENTID would hold a client record until its lease ran out, and barge has only so many.
+        // exit skips the deferred close. A run that left without DESTROY_CLIENTID would hold its client record until
+        // the next run took its slot or the lease ran out, and barge has only so many; with a drawn identity, until
+        // the lease ran out.
         c.close();
         std.process.exit(1);
     };

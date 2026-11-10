@@ -6,7 +6,7 @@
  *   -3 connection lost (the next call makes a new session)
  *   -4 out of memory, or a bad argument
  *   -5 the session was lost and could not be made again
- *   -6 no reply within timeout_ms; the connection is given up and the next call makes a new session
+ *   -6 no connection or no reply within timeout_ms; the connection is given up and the next call makes a new session
  * A client may be called from several threads; its calls take turns on its mutex.
  */
 #ifndef TENDER_H
@@ -37,12 +37,14 @@ typedef struct {
 } tender_entry;
 
 /* owner may be NULL ("tender"); it is the EXCHANGE_ID owner and the tag on every compound.
- * timeout_ms 0 waits forever; it bounds every reply, not the TCP connect itself. keep_alive != 0 starts a thread that renews the lease.
+ * timeout_ms bounds the TCP connect and every reply; 0 waits forever, and a connect as long as the OS allows.
+ * keep_alive != 0 starts a thread that renews the lease.
  * auth_sys != 0 sends AUTH_SYS with this process's uid and gid; 0 sends AUTH_NONE. */
 tender_client *tender_connect(const char *host, uint16_t port, const char *owner, uint32_t timeout_ms, int keep_alive, int auth_sys);
 /* Why the last tender_connect in this process returned NULL: an error name such as "ConnectionRefused",
- * "Timeout" (no answer within timeout_ms), "ConnectionLost" (closed during the handshake) or "UnknownHostName";
- * "" when none has failed. One value per process, so concurrent failed connects overwrite each other. */
+ * "Timeout" (no connection or no answer within timeout_ms), "ConnectionLost" (closed during the handshake) or "ParseFailed"
+ * (a host that is not a numeric IPv4 or IPv6 address: there is no name lookup); "" when none has failed.
+ * One value per process, so concurrent failed connects overwrite each other. */
 const char *tender_connect_error(void);
 void tender_close(tender_client *c);
 

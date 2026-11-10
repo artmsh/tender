@@ -51,39 +51,56 @@ const entries = try c.listDir(gpa, dir);                  // READDIR with kind, 
 defer tender.Client.freeEntries(gpa, entries);
 
 const bytes = try c.readFile(gpa, dir, entries[0].name, entries[0].size());   // every megabyte in flight at once
-defer gpa.free(bytes);
+defer gpa.free(bytes);                                    // the size is a hint: bytes is the file as the server holds it
 
 // Several files or several directories at once: one batch, all slots busy.
 var out: [4]tender.ReadResult = undefined;
 try c.readMany(gpa, dir, &names, &sizes, &out);
 var lists: [16][]tender.Entry = undefined;
-try c.listMany(gpa, &dir_handles, &lists);
+var errs: [16]?anyerror = undefined;
+try c.listManyWithErrors(gpa, &dir_handles, &lists, &errs);   // errs[i] null, or why lists[i] is empty
 ```
 
-`Options`: `owner` (EXCHANGE_ID owner and the compound tag the server logs),
-`auth` (`.none` or `.sys`; `Auth.current()` fills uid, gid and host name),
-`minor`, `slots` (64), `chunk` (1 MiB per READ; the reply size asked for is
-`chunk + 4096`), `timeout_ms` (10 s, 0 = forever; a reply that does not come
-fails the call and the connection, like a soft mount; it does not bound the TCP
-connect itself), `reclaim_complete`
-(off; a client that never OPENs does not owe one, and barge writes a client
-record to disk when it gets one), `log`.
+`listMany` and `listManyWithErrors` always write every list and the caller frees
+them all. A directory that could not be listed gets an empty list and its error,
+and a batch that fails as a whole (no reply within `timeout_ms`, the connection
+or the session lost again on the new session, a caller queued behind a timeout)
+fails every directory in it the same way, so a walk can count each one as unread;
+`listMany` returns the first such error, `listManyWithErrors` only `OutOfMemory`.
+
+`Options`: `owner` (the compound tag the server logs; the EXCHANGE_ID identity
+is the owner plus 64 bits drawn per `Client` and kept across its reconnects, so
+clients may share an owner), `identity` (a fixed EXCHANGE_ID identity instead,
+for a program that runs as one instance under a name it keeps, below), `auth`
+(`.none` or `.sys`; `Auth.current()` fills uid, gid and host name), `minor`,
+`slots` (64), `chunk` (1 MiB per READ, less when the server grants a smaller
+reply; the reply size asked for is `chunk + 4096`), `timeout_ms` (10 s; a TCP
+connect or a reply that does not come in time fails the call and the
+connection, like a soft mount; 0 waits forever for a reply and as long as the
+OS allows for a connect, as does an `Io` that cannot run a concurrent task),
+`reclaim_complete` (off; a client that never OPENs does not owe one, and barge
+writes a client record to disk when it gets one), `log`.
 
 Errors: `NotFound`, `AccessDenied`, `NotDirectory`, `StaleHandle` for the
 statuses a reader meets; `NfsError` for the rest, with the number in
 `client.last_status` and its name from `statusName`; `ShortReply`,
 `UnexpectedOp`, `UnknownAttribute`, `RpcRejected` and `Fragmented` for a reply
-tender could not read, which sets no status; `BadHandle` for a handle longer
-than 128 bytes. A lost session is made
-again once and the call rerun; if that fails too the error is `SessionLost`.
+tender could not read, which sets no status; `IncompleteRead` for READs that
+stopped short of a file's end without saying so (a READ with neither bytes nor
+eof), which sets none either; `BadHandle` for a handle longer than 128 bytes. A
+lost session is made again once and the call rerun; if that fails too the error
+is `SessionLost`.
 Calls on one client take turns on its mutex. A batch call keeps every slot
 busy on its own, so a walk or a `readMany` gains nothing from a second client;
 independent calls that arrive together run one after another, which is what
 several connections are for (below). A caller that queued while another call's
-timeout ran out gets that timeout at once rather than waiting its own. `ConnectionLost` is a dropped socket, retried once on a new session; `Timeout`
-is a reply that did not come in `timeout_ms`, which is not retried, because
-the server is there and not answering and a second wait would only double the
-first. After either, the next call makes a new session by itself.
+timeout ran out, a reply's or a reconnect's, gets that timeout at once rather
+than waiting its own. `ConnectionLost` is a dropped socket, retried once on a
+new session; `Timeout` is a reply or a TCP connect that did not come in
+`timeout_ms`, which is not retried, because the server is there and not
+answering, or not there at all, and a second wait would only double the first.
+After either, the next call makes a new session by itself. A host that is not a
+numeric IPv4 or IPv6 address fails with `ParseFailed`: there is no name lookup.
 
 `examples/glance-adapter.zig` is glance Part 6 on tender: the sixty lines that
 replaced its five hundred, built and run inside glance against barge. It is a
@@ -91,11 +108,16 @@ fragment of glance's `main.zig` (it uses glance's `std`, `Io` and `FileBytes`),
 so this repository does not build it. cine can start from the same shape.
 
 A process that wants several connections, so that calls do not queue on one
-client's mutex, gives each `connect` its own `owner`: the owner is the
-client's identity to the server (RFC 8881 §18.35), and a second EXCHANGE_ID
-under the same owner with a new verifier is that client restarting, which
-ends the first session with `NFS4ERR_BADSESSION`. vitrine Part 3 keeps six,
-`vitrine-0` to `vitrine-5`, one per request a browser has in flight.
+client's mutex, opens several clients, under one owner or several: each draws
+its own identity, so they do not end each other's sessions, and neither do
+processes or TVs that share an owner. A drawn identity is never sent again,
+though, so a process that ends without `close` (killed, crashed) leaves its
+client record on the server until the lease runs out, and barge before
+`c3bdaf4` keeps 8. A program that runs as one instance under names it keeps,
+such as vitrine Part 3's six connections `vitrine-0` to `vitrine-5`, passes
+those names as `identity`, so that its next run is the same clients restarting
+and takes over their records (RFC 8881 §18.35.4). Two live clients with one
+fixed identity end each other's sessions with `NFS4ERR_BADSESSION`.
 
 ## From C, Babashka, and anything with an FFI
 
@@ -112,6 +134,11 @@ tender_read(c, &root, tender_entry_name(entries, 0), tender_entry_size(entries, 
 tender_free(bytes, len); tender_free_entries(entries, n); tender_close(c);
 ```
 
+`tender_connect_as` takes a fixed identity after the owner (NULL draws one, as
+`tender_connect` does). `tender_listmany` sets a code per directory, and when the
+batch fails as a whole it puts that code in every one, so the codes alone say
+which directories were listed.
+
 `bb/tender.clj` is the Babashka namespace over that, in the shape of vitrine's
 own `vitrine.nfs`. vitrine Part 3 keeps its own binding of the same functions,
 with a pool of connections and an `IOException` for an unreachable server, so
@@ -119,10 +146,11 @@ the two are alike but not interchangeable:
 
 ```clojure
 (require '[tender :as nfs])
-(def c (nfs/connect "nfs://192.168.88.22:20490/" {:owner "vitrine" :timeout 10000}))
+(def c (nfs/connect "nfs://192.168.88.22:20490/" {:owner "vitrine" :timeout 10000}))   ; :identity "vitrine-0" for a fixed one
 (nfs/list-dir c (nfs/root c))       ; [{:name :type :size :mtime :fileid :fh :error} …]
 (nfs/read-file c "2013-01 Lisbon/IMG_0001.JPG")   ; bytes, or nil when there is no such file
-(nfs/walk c)                        ; every file below the root, a level at a time, dot names skipped
+(nfs/walk c)                        ; every file below the root, a level at a time, dot names skipped;
+                                    ; (:unread (meta …)) the directories that could not be listed, as [path message]
 (nfs/close! c)
 ```
 
@@ -139,9 +167,11 @@ tender cat  nfs://host:port/path > out  the file
 tender walk nfs://host:port/path        every directory below the path, all of a level at once, and counts
 ```
 
-With `--owner NAME`, `--timeout MS`, `--port N` for a URL without one, `--sys`
-for AUTH_SYS, `--print` to list every path on `walk`, and `-v` for one line per
-session event.
+With `--owner NAME`, `--identity ID` for a fixed identity, `--timeout MS`,
+`--port N` for a URL without one, `--sys` for AUTH_SYS, `--print` to list every
+path on `walk`, and `-v` for one line per session event, among them the identity
+and a connect that ran out of time. `walk` counts each directory it could not
+list as unread and still exits 0.
 
 `zig build` builds ReleaseSafe unless told otherwise. A Debug build of the
 library aborts the process when a reply times out: Zig 0.17's threaded Io
@@ -151,12 +181,20 @@ as its timeout.
 
 ## Tests
 
-`zig build test` runs the unit tests (XDR, bitmaps and attribute decoding,
-URLs). `scripts/smoke.sh` (also `bb smoke`) starts a local barge on a fixture
+`zig build test` runs the unit tests: XDR, bitmaps and attribute decoding, URLs
+and identities; the failure paths a loopback socket with replies written in
+advance can stand in for (a batch that breaks, a half-listed directory, the C
+codes of a failed batch, a handshake refused after EXCHANGE_ID, READs skipped
+past a reported end); whole-file reads against a fake server that caps,
+shortens and reorders its replies; and a connect to 192.0.2.1 (TEST-NET-1) that
+must give up at `timeout_ms`, which sends one SYN from each of the two test
+runners. `scripts/smoke.sh` (also `bb smoke`) starts a local barge on a fixture
 tree and checks the CLI and the Babashka namespace against the files on disk:
-entry and file counts, byte-identical reads, a missing file, and that the
-server saw no OPEN. It expects barge and a fixture at the paths in the script
-or in `BARGE` and `FIXTURE`.
+entry and file counts, byte-identical reads, a missing file, a `list-dirs` with
+barge stopped by `kill -STOP` that must fail every directory with -6, and that
+the server saw no OPEN; its exit trap continues barge before killing it. It
+expects barge and a fixture at the paths in the script or in `BARGE` and
+`FIXTURE`.
 
 ## Numbers
 

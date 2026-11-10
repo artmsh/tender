@@ -1,7 +1,8 @@
 /* tender: an NFSv4.1/4.2 client for programs that only read. C ABI of libtender.
  *
  * Every function that can fail returns 0 on success or a negative code:
- *   -1 NFS error, the status is in tender_last_status(); also a reply that could not be decoded, which sets no status
+ *   -1 NFS error, the status is in tender_last_status(); also a reply that could not be decoded, or READs that stopped
+ *      short of the file's end without saying so, which set no status
  *   -2 not found (NFS4ERR_NOENT)
  *   -3 connection lost (the next call makes a new session)
  *   -4 out of memory, or a bad argument
@@ -71,9 +72,12 @@ uint64_t tender_entry_fileid(const tender_entry *entries, uint32_t i);
 uint32_t tender_entry_error(const tender_entry *entries, uint32_t i);
 void tender_entry_fh(const tender_entry *entries, uint32_t i, tender_fh *out);
 
-/* size_hint < 0 when unknown. The bytes are freed with tender_free(out, len). */
+/* size_hint < 0 when unknown. Either way it only plans the READs: *len is the file's length as the server reports it
+ * when read, shorter or longer than the hint. The bytes are freed with tender_free(out, len). */
 int tender_read(tender_client *c, const tender_fh *dir, const char *name, int64_t size_hint, uint8_t **out, uint64_t *len);
 int tender_read_path(tender_client *c, const char *path, uint8_t **out, uint64_t *len);
+/* Up to len bytes at offset in one READ. Fewer without *eof (one READ carries at most 1 MiB and what the server's
+ * reply size allows, and a server may return less): ask again from offset + *out_len. */
 int tender_read_range(tender_client *c, const tender_fh *fh, uint64_t offset, uint32_t len, uint8_t **out, uint64_t *out_len, int *eof);
 void tender_free(uint8_t *p, uint64_t len);
 

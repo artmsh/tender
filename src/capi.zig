@@ -3,7 +3,8 @@
 //! that can call C. Every function that fails returns a negative code and
 //! leaves the NFS status, when there is one, in tender_last_status.
 //!
-//! Return codes: 0 ok, -1 NFS error (see tender_last_status) or a reply that could not be decoded, -2 not found,
+//! Return codes: 0 ok, -1 NFS error (see tender_last_status), a reply that could not be decoded, or READs that stopped
+//! short of the file's end without saying so, -2 not found,
 //! -3 connection lost, -4 out of memory or bad argument, -5 session lost
 //! twice over, -6 no connection or no reply within timeout_ms (the next call makes a new session).
 const std = @import("std");
@@ -53,7 +54,7 @@ fn code(err: anyerror) c_int {
         error.OutOfMemory, error.BadHandle => -4,
         error.SessionLost => -5,
         error.Timeout => -6,
-        error.NfsError, error.AccessDenied, error.NotDirectory, error.StaleHandle, error.UnknownAttribute, error.ShortReply, error.UnexpectedOp => -1,
+        error.NfsError, error.AccessDenied, error.NotDirectory, error.StaleHandle, error.UnknownAttribute, error.ShortReply, error.UnexpectedOp, error.IncompleteRead => -1,
         else => -3, // the connection: refused, reset, closed, or a reply that was not RPC
     };
 }
@@ -226,7 +227,8 @@ export fn tender_entry_fh(entries: [*]const CEntry, i: u32, out: *CFh) void {
     out.* = entries[i].fh;
 }
 
-/// The whole file name in dir. size_hint < 0 means unknown. *out is freed with tender_free.
+/// The whole file name in dir, to the end the server reports. size_hint < 0 means unknown; either way it only plans the
+/// READs, and *len is the file's length as read. *out is freed with tender_free.
 export fn tender_read(c: *Client, dir: *const CFh, name: [*:0]const u8, size_hint: i64, out: *?[*]u8, len: *u64) c_int {
     const d = dir.to() orelse return -4;
     const size: ?u64 = if (size_hint < 0) null else @intCast(size_hint);
@@ -244,7 +246,9 @@ export fn tender_read_path(c: *Client, path: [*:0]const u8, out: *?[*]u8, len: *
     return 0;
 }
 
-/// Up to len bytes of fh at offset in one READ; *eof set when that reached the end. *out is freed with tender_free.
+/// Up to len bytes of fh at offset in one READ; *eof set when that reached the end. Fewer bytes without *eof (one READ
+/// carries at most chunk and what the granted reply holds, and a server may return less): ask again from offset plus
+/// *out_len. *out is freed with tender_free.
 export fn tender_read_range(c: *Client, fh: *const CFh, offset: u64, len: u32, out: *?[*]u8, out_len: *u64, eof: *c_int) c_int {
     const f = fh.to() orelse return -4;
     var at_end = false;

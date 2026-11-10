@@ -15,7 +15,8 @@ STATE=$(mktemp -d)
 zig build
 ( cd $STATE && exec $BARGE $PORT $FIXTURE > barge.log 2>&1 ) &
 BPID=$!
-trap 'kill $BPID 2>/dev/null; rm -rf $STATE' EXIT
+# CONT first, so that a check failing while barge is stopped cannot leave it stopped: a stopped process runs no signal handler until it is continued.
+trap 'kill -CONT $BPID 2>/dev/null; kill $BPID 2>/dev/null; rm -rf $STATE' EXIT
 sleep 1
 head -1 $STATE/barge.log
 
@@ -67,6 +68,23 @@ check "bb read by path == read by dir+name" "$4" "true"
 check "bb md5 matches disk" "$5" "$(md5 -q "$FIXTURE/$first_dir/$first_file")"
 check "bb missing file is nil" "$6" "true"
 check "bb slots" "$7" "64"
+
+echo "== a batch the server stops answering fails every directory"
+# barge is stopped between the handles and the batch, so both READDIRs go unanswered and the batch times out as a whole;
+# each directory must come back as an error, not as an empty listing.
+stall_out=$(bb -e "
+(require '[tender :as t] '[babashka.process :as p])
+(let [c (t/connect \"$URL/\" {:timeout 1000 :owner \"smoke-stall\"})]
+  (try
+    (let [root (t/root c)
+          dir  (t/lookup c nil \"$first_dir\")
+          res  (try (p/shell \"kill -STOP $BPID\")
+                    (t/list-dirs c [root dir])
+                    (finally (p/shell \"kill -CONT $BPID\")))]
+      (println (count res) (mapv #(if (instance? clojure.lang.ExceptionInfo %) (:rc (ex-data %)) :listed) res)))
+    (finally (t/close! c))))")
+echo "     $stall_out"
+check "stalled list-dirs: every directory an error with rc -6" "$stall_out" "2 [-6 -6]"
 
 echo "== server saw no OPEN"
 check "OPEN count in barge log" "$(grep -c ' OPEN ' $STATE/barge.log || true)" "0"

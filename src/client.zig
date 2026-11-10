@@ -140,7 +140,8 @@ pub const Options = struct {
     /// Bytes per READ, and the reply size asked for: chunk plus 4 KiB of headers.
     chunk: u32 = 1 << 20,
     /// A TCP connect or a reply that does not come within this many milliseconds fails with Timeout and gives up the
-    /// connection; 0 waits forever for a reply, and as long as the OS allows for a connect.
+    /// connection; 0 waits forever for a reply, and as long as the OS allows for a connect. The connect is bounded by
+    /// running it as a concurrent task of the Io, so with an Io that cannot run one it too waits as long as the OS allows.
     timeout_ms: u32 = 10_000,
     /// Send RECLAIM_COMPLETE after CREATE_SESSION. A client that never OPENs or LOCKs does not owe one (§18.51), and some servers write a record to disk when they get it.
     reclaim_complete: bool = false,

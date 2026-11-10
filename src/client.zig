@@ -137,7 +137,8 @@ pub const Options = struct {
     minor: u32 = 2,
     /// Slots asked for; the server may grant fewer.
     slots: u32 = 64,
-    /// Bytes per READ, and the reply size asked for: chunk plus 4 KiB of headers.
+    /// Bytes per READ, and the reply size asked for: chunk plus 4 KiB of headers. A READ asks for less when the server
+    /// grants a smaller reply, because the reply could not carry more.
     chunk: u32 = 1 << 20,
     /// A reply that does not come within this many milliseconds fails the call and the connection; 0 waits forever.
     timeout_ms: u32 = 10_000,
@@ -149,6 +150,8 @@ pub const Options = struct {
 
 pub const Error = error{
     ShortReply,
+    /// READ replies that stopped short of the file's end without saying so: one returned no bytes and no eof.
+    IncompleteRead,
     UnexpectedOp,
     NfsError,
     NotFound,
@@ -240,6 +243,15 @@ pub const Client = struct {
     /// The anonymous stateid (§8.2.3): a READ that carries it holds no open and asks for none.
     const anonymous: [16]u8 = @splat(0);
     const header_room: u32 = 4096;
+
+    /// Bytes per READ: `chunk`, or less when the granted reply size leaves less room. A server caps a READ at what its
+    /// reply can carry (barge does) or refuses the reply (NFS4ERR_REP_TOO_BIG), so asking for more than the grant buys
+    /// only a short read and a second round trip. A grant too small for the usual header room gets half of it, and the
+    /// count is never 0, which would ask for nothing forever.
+    fn readCount(c: *const Client) u32 {
+        const room = if (c.max_response > 2 * header_room) c.max_response - header_room else c.max_response / 2;
+        return @max(1, @min(c.opts.chunk, room));
+    }
 
     /// Connect and make a session: EXCHANGE_ID, CREATE_SESSION, and a GETATTR of the root for lease_time.
     pub fn connect(io: Io, gpa: std.mem.Allocator, host: []const u8, port: u16, opts: Options) !*Client {
@@ -836,31 +848,143 @@ pub const Client = struct {
         for (job.lists, 0..) |*l, i| out[i] = try l.toOwnedSlice(gpa);
     }
 
+    /// What a whole-file read knows of one file so far. The size the caller passed is a hint: it plans the first READs
+    /// and sizes the buffer, and nothing else. The file is the bytes from 0 to the end a READ reports, and it is done
+    /// when every one of them has arrived. Replies land in any order and may be short, past the end, or beyond the hint
+    /// (RFC 8881 §18.22), so nothing here assumes a READ returned what it asked for. It touches no network: ReadJob
+    /// feeds it replies, and so do the tests.
+    const FileRead = struct {
+        /// The allocation; only the ranges in `covered` hold bytes of the file.
+        buf: []u8 = &.{},
+        /// The ranges that have arrived, sorted and merged.
+        covered: std.ArrayList(Range) = .empty,
+        /// The lowest end any READ reported eof at. A READ wholly past the end reports eof at its own offset, which is
+        /// higher, so the lowest is the file's end, and a reply that comes later never moves it out.
+        eof: ?u64 = null,
+        /// The end of the furthest READ asked for. A reply that reaches it without eof means the file is longer than planned.
+        frontier: u64 = 0,
+
+        const Range = struct { start: u64, end: u64 };
+        /// A READ to send: `count` bytes at `offset`.
+        const Want = struct { offset: u64, count: u32 };
+
+        /// Records that a READ of `count` bytes at `offset` is going out.
+        fn ask(f: *FileRead, offset: u64, count: u32) Want {
+            f.frontier = @max(f.frontier, offset + count);
+            return .{ .offset = offset, .count = count };
+        }
+
+        /// One READ reply: `data` from `offset`, for a READ that asked for `asked` bytes, and its eof flag. Returns the
+        /// READ still to send, if any: the rest of a short read, or the next `step` bytes of a file that turned out
+        /// longer than planned. `hint` sizes the buffer when the first bytes land, so a file whose hint was right is
+        /// copied into place once and never moved.
+        fn land(f: *FileRead, gpa: std.mem.Allocator, hint: u64, offset: u64, asked: u32, reply: []const u8, reply_eof: bool, step: u32) !?Want {
+            if (f.eof) |e| if (offset >= e) return null; // wholly past the end: it can neither add bytes nor move the end
+            // More than was asked breaks §18.22, and may be another READ's bytes: only what was asked is kept, the rest
+            // is asked for like any byte not yet seen, and an eof that came with it is not believed.
+            const data = reply[0..@min(reply.len, asked)];
+            const eof = reply_eof and data.len == reply.len;
+            const end = offset + data.len;
+            if (eof) f.eof = @min(end, f.eof orelse end);
+            const limit = f.eof orelse std.math.maxInt(u64);
+            const keep = @min(end, limit);
+            if (keep > offset) {
+                try f.reserve(gpa, hint, keep);
+                @memcpy(f.buf[@intCast(offset)..@intCast(keep)], data[0..@intCast(keep - offset)]);
+                try f.cover(gpa, offset, keep);
+            }
+            if (eof or end >= limit) return null;
+            // Neither bytes nor eof: the same READ would get the same answer, so the file fails rather than loops, as
+            // the Linux client fails a short read that made no progress.
+            if (data.len == 0) return error.IncompleteRead;
+            if (data.len < asked) return f.ask(end, @intCast(@min(offset + asked, limit) - end));
+            if (end >= f.frontier) return f.ask(end, step);
+            return null;
+        }
+
+        /// Makes the buffer hold at least `end` bytes: the hint's worth when the first bytes land, then doubling, so a
+        /// file that grew well past its hint is not copied again for every READ.
+        fn reserve(f: *FileRead, gpa: std.mem.Allocator, hint: u64, end: u64) !void {
+            if (end <= f.buf.len) return;
+            const want = if (f.buf.len == 0) @max(hint, end) else @max(end, @min(2 * @as(u64, f.buf.len), std.math.maxInt(usize)));
+            f.buf = try gpa.realloc(f.buf, std.math.cast(usize, want) orelse return error.OutOfMemory);
+        }
+
+        /// Adds [start, end) to the ranges that have arrived, merged with every range it overlaps or touches.
+        fn cover(f: *FileRead, gpa: std.mem.Allocator, start: u64, end: u64) !void {
+            const have = f.covered.items;
+            var i: usize = 0;
+            while (i < have.len and have[i].end < start) : (i += 1) {}
+            var merged: Range = .{ .start = start, .end = end };
+            var k = i;
+            while (k < have.len and have[k].start <= end) : (k += 1) {
+                merged.start = @min(merged.start, have[k].start);
+                merged.end = @max(merged.end, have[k].end);
+            }
+            try f.covered.replaceRange(gpa, i, k - i, &.{merged});
+        }
+
+        /// A READ has reported the end, and every byte before it has arrived.
+        fn done(f: *const FileRead) bool {
+            const e = f.eof orelse return false;
+            const first = if (f.covered.items.len > 0) f.covered.items[0] else return e == 0;
+            return e == 0 or (first.start == 0 and first.end >= e);
+        }
+
+        /// The file's bytes, exactly [0, eof), handed over: the caller frees them with that length, as tender_free does.
+        fn finish(f: *FileRead, gpa: std.mem.Allocator) ![]u8 {
+            std.debug.assert(f.done());
+            const n = std.math.cast(usize, f.eof.?) orelse return error.OutOfMemory;
+            if (n == 0) {
+                gpa.free(f.buf);
+                f.buf = &.{};
+                return gpa.alloc(u8, 0);
+            }
+            const bytes = try gpa.realloc(f.buf, n);
+            f.buf = &.{};
+            return bytes;
+        }
+
+        fn deinit(f: *FileRead, gpa: std.mem.Allocator) void {
+            gpa.free(f.buf);
+            f.covered.deinit(gpa);
+            f.* = .{};
+        }
+    };
+
     const ReadJob = struct {
         c: *Client,
         gpa: std.mem.Allocator,
         dir: Fh,
         names: []const []const u8,
         known: []?u64,
-        bufs: []?[]u8,
+        files: []FileRead,
         errs: []?anyerror,
         pieces: std.ArrayList(ReadPiece) = .empty,
-        const ReadPiece = struct { file: usize, offset: u64 };
+        /// One READ, and whether its compound also asks GETATTR for the size: the reply is decoded by what was sent.
+        const ReadPiece = struct { file: usize, offset: u64, count: u32, size: bool };
 
+        fn add(j: *ReadJob, file: usize, want: FileRead.Want, size: bool) !void {
+            try j.pieces.append(j.gpa, .{ .file = file, .offset = want.offset, .count = want.count, .size = size });
+        }
+
+        /// READs of `step` bytes from `from` up to `total`, all for the next round.
+        fn plan(j: *ReadJob, file: usize, from: u64, total: u64, step: u32) !void {
+            var off = from;
+            while (off < total) : (off += step) try j.add(file, j.files[file].ask(off, step), false);
+        }
+
+        /// Every READ of a file whose size is known goes out at once. The last asks for a whole step whatever the hint
+        /// says is left, so a file that grew a little is still read in that round. A file of unknown size gets one READ,
+        /// with GETATTR of the size, and the rest once that answers. A rerun after a lost session starts here again.
         fn reset(j: *ReadJob) !void {
-            for (j.bufs) |*b| if (b.*) |x| {
-                j.gpa.free(x);
-                b.* = null;
-            };
+            for (j.files) |*f| f.deinit(j.gpa);
             @memset(j.errs, null);
             j.pieces.clearRetainingCapacity();
-            for (j.names, 0..) |_, i| {
-                const total = j.known[i] orelse j.c.opts.chunk;
-                var off: u64 = 0;
-                while (off < total or (off == 0 and total == 0)) : (off += j.c.opts.chunk) {
-                    try j.pieces.append(j.gpa, .{ .file = i, .offset = off });
-                    if (total == 0) break;
-                }
+            const step = j.c.readCount();
+            for (j.known, 0..) |size, i| {
+                try j.add(i, j.files[i].ask(0, step), size == null);
+                if (size) |total| try j.plan(i, step, total, step);
             }
         }
         fn count(j: *ReadJob) usize {
@@ -872,65 +996,82 @@ pub const Client = struct {
             try req.w.bytes(j.dir.slice());
             try req.op(.lookup);
             try req.w.bytes(j.names[p.file]);
-            if (j.known[p.file] == null) {
+            if (p.size) {
                 try req.op(.getattr);
                 try writeBitmap(&req.w, &.{Attr.size});
             }
             try req.op(.read);
             try req.w.fixed(&anonymous);
             try req.w.hyper(p.offset);
-            try req.w.word(j.c.opts.chunk);
+            try req.w.word(p.count);
         }
         fn take(j: *ReadJob, i: usize, rep: *Reply) !void {
             const p = j.pieces.items[i];
             const c = j.c;
-            const f = p.file;
             try rep.next(c, .sequence);
             try rep.skipSequence();
             try rep.next(c, .putfh);
             try rep.next(c, .lookup);
-            if (j.known[f] == null) {
+            var size: ?u64 = null;
+            if (p.size) {
                 try rep.next(c, .getattr);
-                const a = try readAttrs(&rep.r);
-                j.known[f] = a.size;
-                var off: u64 = c.opts.chunk;
-                while (off < a.size) : (off += c.opts.chunk) try j.pieces.append(j.gpa, .{ .file = f, .offset = off });
+                size = (try readAttrs(&rep.r)).size;
             }
             try rep.next(c, .read);
-            _ = try rep.r.word(); // eof
+            const eof = (try rep.r.word()) != 0;
             const data = try rep.r.bytes();
-            const total = j.known[f].?;
-            if (j.bufs[f] == null) j.bufs[f] = try j.gpa.alloc(u8, std.math.cast(usize, total) orelse return error.OutOfMemory);
-            if (p.offset + data.len > total) return error.ShortReply;
-            @memcpy(j.bufs[f].?[@intCast(p.offset)..][0..data.len], data);
+            if (j.errs[p.file] != null) return; // another READ of this file failed, and the file is that error
+            const step = c.readCount();
+            if (size) |total| {
+                j.known[p.file] = total;
+                // The rest of the file by the size the server gave, all in the next round, unless this READ already
+                // reached the end. Planned before the landing, so a full first READ is not taken for a file that grew.
+                if (!eof) try j.plan(p.file, p.offset + p.count, total, step);
+            }
+            const more = try j.files[p.file].land(j.gpa, j.known[p.file] orelse 0, p.offset, p.count, data, eof, step);
+            if (more) |want| try j.add(p.file, want, false);
         }
         fn failed(j: *ReadJob, i: usize, err: anyerror) void {
             j.errs[j.pieces.items[i].file] = err;
         }
+
+        /// Each file's outcome into out[i]: its bytes from 0 to the end the server reported, or its error. A file whose
+        /// READs ended without covering it is IncompleteRead, never a buffer with bytes nobody read. On failure nothing
+        /// in out is the caller's.
+        fn results(j: *ReadJob, out: []ReadResult) !void {
+            var given: usize = 0;
+            errdefer for (out[0..given]) |o| if (o.bytes) |b| j.gpa.free(b);
+            for (out, j.files, j.errs) |*o, *f, e| {
+                o.* = if (e) |err| .{ .err = err } else if (!f.done()) .{ .err = error.IncompleteRead } else .{ .bytes = try f.finish(j.gpa) };
+                given += 1;
+            }
+        }
     };
 
-    /// Reads several files of one directory with every READ in flight at once: PUTFH, LOOKUP, (GETATTR size), READ per megabyte. sizes[i] may be null when unknown. out[i].bytes is the file, or null with out[i].err set.
+    /// Reads several files of one directory with every READ in flight at once: PUTFH, LOOKUP, (GETATTR size), READ per
+    /// `chunk` bytes, or per what the granted reply carries when that is less. sizes[i] is a hint, null when unknown:
+    /// it plans the READs that go out together, and nothing more. out[i].bytes is the file as the server holds it, from
+    /// 0 to the end a READ reports, whatever the hint said: shorter when the file shrank, read on until a READ says eof
+    /// when it grew, a short READ asked again from where it stopped. Or null with out[i].err set.
     pub fn readMany(c: *Client, gpa: std.mem.Allocator, dir: Fh, names: []const []const u8, sizes: []const ?u64, out: []ReadResult) !void {
         std.debug.assert(names.len == sizes.len and names.len == out.len);
         try c.enter();
         defer c.mutex.unlock(c.io);
-        var job: ReadJob = .{ .c = c, .gpa = gpa, .dir = dir, .names = names, .known = try gpa.dupe(?u64, sizes), .bufs = try gpa.alloc(?[]u8, names.len), .errs = try gpa.alloc(?anyerror, names.len) };
-        defer gpa.free(job.known);
-        defer gpa.free(job.bufs);
-        defer gpa.free(job.errs);
+        const known = try gpa.dupe(?u64, sizes);
+        defer gpa.free(known);
+        const files = try gpa.alloc(FileRead, names.len);
+        defer gpa.free(files);
+        @memset(files, .{});
+        defer for (files) |*f| f.deinit(gpa);
+        const errs = try gpa.alloc(?anyerror, names.len);
+        defer gpa.free(errs);
+        var job: ReadJob = .{ .c = c, .gpa = gpa, .dir = dir, .names = names, .known = known, .files = files, .errs = errs };
         defer job.pieces.deinit(gpa);
-        @memset(job.bufs, null);
-        errdefer for (job.bufs) |b| if (b) |x| gpa.free(x);
         try c.runBatch(gpa, ReadJob, &job);
-        for (out, 0..) |*o, i| {
-            if (job.errs[i]) |e| {
-                if (job.bufs[i]) |b| gpa.free(b);
-                o.* = .{ .err = e };
-            } else o.* = .{ .bytes = job.bufs[i] orelse try gpa.alloc(u8, 0) };
-        }
+        try job.results(out);
     }
 
-    /// One file of dir, whole, in memory. size may be null.
+    /// One file of dir, whole, in memory, to the end the server reports. size is a hint and may be null.
     pub fn readFile(c: *Client, gpa: std.mem.Allocator, dir: Fh, name: []const u8, size: ?u64) ![]u8 {
         var out: [1]ReadResult = undefined;
         try c.readMany(gpa, dir, &.{name}, &.{size}, &out);
@@ -945,7 +1086,9 @@ pub const Client = struct {
         return c.readFile(gpa, dir, std.fs.path.basename(path), null);
     }
 
-    /// Up to `len` bytes of fh at offset, in one READ, and whether that reached the end.
+    /// Up to `len` bytes of fh at offset, in one READ, and whether that reached the end. One READ asks for no more than
+    /// `chunk` and what the granted reply carries, and a server may return fewer bytes still (RFC 8881 §18.22): fewer
+    /// than asked without eof means ask again from offset plus what came back.
     pub fn readRange(c: *Client, gpa: std.mem.Allocator, fh: Fh, offset: u64, len: u32, eof: ?*bool) ![]u8 {
         try c.enter();
         defer c.mutex.unlock(c.io);
@@ -969,7 +1112,7 @@ pub const Client = struct {
         try req.op(.read);
         try req.w.fixed(&anonymous);
         try req.w.hyper(offset);
-        try req.w.word(@min(len, c.opts.chunk));
+        try req.w.word(@min(len, c.readCount()));
         try c.send(&req);
         var rep = try c.receive(c.gpa);
         defer c.gpa.free(rep.buf);
@@ -1093,4 +1236,346 @@ test "a fattr4 with type, size and mtime decodes in attribute order" {
 test "status names" {
     try std.testing.expectEqualStrings("noent", statusName(2));
     try std.testing.expectEqualStrings("no_grace", statusName(10033));
+}
+
+// ----- whole-file reads without a server -----
+
+test "a READ asks for chunk, or what the granted reply carries when that is less" {
+    var c: Client = undefined;
+    c.opts = .{ .chunk = 1 << 20 };
+    c.max_response = (1 << 20) + 4096; // barge's grant
+    try std.testing.expectEqual(@as(u32, 1 << 20), c.readCount());
+    c.opts.chunk = 2 << 20;
+    try std.testing.expectEqual(@as(u32, 1 << 20), c.readCount());
+    c.max_response = 64 * 1024;
+    try std.testing.expectEqual(@as(u32, 60 * 1024), c.readCount());
+    c.max_response = 4096; // too small for the header room: half, never 0 and never an underflow
+    try std.testing.expectEqual(@as(u32, 2048), c.readCount());
+    c.opts.chunk = 0;
+    try std.testing.expectEqual(@as(u32, 1), c.readCount());
+}
+
+test "ranges that arrive out of order merge into one" {
+    const gpa = std.testing.allocator;
+    var f: Client.FileRead = .{};
+    defer f.deinit(gpa);
+    try f.cover(gpa, 8, 12);
+    try f.cover(gpa, 0, 2);
+    try f.cover(gpa, 14, 16);
+    try std.testing.expectEqual(@as(usize, 3), f.covered.items.len);
+    try f.cover(gpa, 3, 9); // overlaps one, leaves a hole at 2
+    try std.testing.expectEqual(@as(usize, 3), f.covered.items.len);
+    try f.cover(gpa, 2, 3); // touches both neighbours
+    try f.cover(gpa, 12, 14);
+    try std.testing.expectEqual(@as(usize, 1), f.covered.items.len);
+    try std.testing.expectEqual(Client.FileRead.Range{ .start = 0, .end = 16 }, f.covered.items[0]);
+}
+
+/// Lands one reply for a READ of `asked` bytes at `offset` of `file`, as a server that returns up to `cap` bytes would.
+fn landFrom(f: *Client.FileRead, file: []const u8, hint: u64, offset: u64, asked: u32, cap: u32, step: u32) !?Client.FileRead.Want {
+    const from: usize = @intCast(@min(offset, file.len));
+    const n = @min(asked, cap, file.len - from);
+    return f.land(std.testing.allocator, hint, offset, asked, file[from..][0..n], from + n >= file.len, step);
+}
+
+fn expectFile(f: *Client.FileRead, want: []const u8) !void {
+    try std.testing.expect(f.done());
+    const got = try f.finish(std.testing.allocator);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings(want, got);
+}
+
+test "full READs give the file, in order or not" {
+    const gpa = std.testing.allocator;
+    const file = "0123456789";
+    for ([_][3]u64{ .{ 0, 4, 8 }, .{ 8, 4, 0 }, .{ 4, 8, 0 } }) |order| {
+        var f: Client.FileRead = .{};
+        defer f.deinit(gpa);
+        for ([_]u64{ 0, 4, 8 }) |off| _ = f.ask(off, 4);
+        for (order) |off| try std.testing.expectEqual(@as(?Client.FileRead.Want, null), try landFrom(&f, file, 10, off, 4, 4, 4));
+        try expectFile(&f, file);
+    }
+}
+
+test "a short READ is asked again from where it stopped" {
+    const gpa = std.testing.allocator;
+    var f: Client.FileRead = .{};
+    defer f.deinit(gpa);
+    _ = f.ask(0, 8);
+    const more = (try landFrom(&f, "01234567", 8, 0, 8, 3, 8)).?;
+    try std.testing.expectEqual(Client.FileRead.Want{ .offset = 3, .count = 5 }, more);
+    try std.testing.expect(!f.done());
+    const again = (try landFrom(&f, "01234567", 8, 3, 5, 3, 8)).?;
+    try std.testing.expectEqual(Client.FileRead.Want{ .offset = 6, .count = 2 }, again);
+    try std.testing.expectEqual(@as(?Client.FileRead.Want, null), try landFrom(&f, "01234567", 8, 6, 2, 3, 8));
+    try expectFile(&f, "01234567");
+}
+
+test "a file that shrank ends where a READ says, and a READ past that end does not move it" {
+    const gpa = std.testing.allocator;
+    const file = "012345"; // the hint said 12
+    for ([_][3]u64{ .{ 8, 4, 0 }, .{ 0, 4, 8 }, .{ 4, 0, 8 } }) |order| {
+        var f: Client.FileRead = .{};
+        defer f.deinit(gpa);
+        for ([_]u64{ 0, 4, 8 }) |off| _ = f.ask(off, 4);
+        for (order) |off| try std.testing.expectEqual(@as(?Client.FileRead.Want, null), try landFrom(&f, file, 12, off, 4, 4, 4));
+        try std.testing.expectEqual(@as(?u64, 6), f.eof);
+        try expectFile(&f, file);
+    }
+}
+
+test "a file that grew past its hint is read on until a READ says eof" {
+    const gpa = std.testing.allocator;
+    const file = "0123456789abcdefghij";
+    var f: Client.FileRead = .{};
+    defer f.deinit(gpa);
+    var want: ?Client.FileRead.Want = f.ask(0, 4); // the hint said 4
+    var reads: usize = 0;
+    while (want) |w| : (reads += 1) want = try landFrom(&f, file, 4, w.offset, w.count, 4, 4);
+    try std.testing.expectEqual(@as(usize, 5), reads); // the fifth ends at the end and says so
+    try expectFile(&f, file);
+}
+
+test "bytes past a reported end are dropped, and a gap leaves the file unfinished" {
+    const gpa = std.testing.allocator;
+    var f: Client.FileRead = .{};
+    defer f.deinit(gpa);
+    for ([_]u64{ 0, 4, 8 }) |off| _ = f.ask(off, 4);
+    try std.testing.expectEqual(@as(?Client.FileRead.Want, null), try f.land(gpa, 12, 4, 4, "45", true, 4)); // eof at 6
+    try std.testing.expectEqual(@as(?Client.FileRead.Want, null), try f.land(gpa, 12, 8, 4, "89ab", false, 4)); // past it: ignored
+    try std.testing.expect(!f.done()); // 0 to 4 has not come
+    try std.testing.expectEqual(@as(?Client.FileRead.Want, null), try f.land(gpa, 12, 0, 4, "0123XYZ", false, 4)); // more than asked: kept as asked
+    try expectFile(&f, "012345");
+}
+
+test "a reply longer than its READ is kept as far as asked, and its eof is not believed" {
+    const gpa = std.testing.allocator;
+    var f: Client.FileRead = .{};
+    defer f.deinit(gpa);
+    _ = f.ask(0, 4);
+    const more = (try f.land(gpa, 4, 0, 4, "012345", true, 4)).?;
+    try std.testing.expectEqual(Client.FileRead.Want{ .offset = 4, .count = 4 }, more);
+    try std.testing.expectEqual(@as(?Client.FileRead.Want, null), try f.land(gpa, 4, 4, 4, "45", true, 4));
+    try expectFile(&f, "012345");
+}
+
+test "an empty file, and a READ that returns nothing short of the end" {
+    const gpa = std.testing.allocator;
+    var f: Client.FileRead = .{};
+    defer f.deinit(gpa);
+    _ = f.ask(0, 4);
+    try std.testing.expectEqual(@as(?Client.FileRead.Want, null), try f.land(gpa, 0, 0, 4, "", true, 4));
+    try expectFile(&f, "");
+    var g: Client.FileRead = .{};
+    defer g.deinit(gpa);
+    _ = g.ask(0, 4);
+    try std.testing.expectError(error.IncompleteRead, g.land(gpa, 0, 0, 4, "", false, 4));
+}
+
+/// A server for ReadJob without a socket: it decodes the compounds ReadJob builds and answers them from `files`.
+const FakeServer = struct {
+    files: []const struct { []const u8, []const u8 },
+    /// The most bytes one READ returns, below what was asked: a server's own limit.
+    cap: u32 = std.math.maxInt(u32),
+    /// Report eof only to a READ that returns nothing, as some servers do for a READ that ends exactly at the end.
+    lazy_eof: bool = false,
+    reads: usize = 0,
+    getattrs: usize = 0,
+    largest_ask: u32 = 0,
+
+    fn answer(s: *FakeServer, gpa: std.mem.Allocator, request: []const u8) ![]u8 {
+        var r: xdr.Reader = .{ .data = request };
+        var w: xdr.Writer = .{ .gpa = gpa };
+        errdefer w.deinit();
+        try w.word(@intFromEnum(Op.sequence));
+        try w.word(0);
+        try w.fixed(&@as([36]u8, @splat(0))); // session, sequenceid, slotid, highest, target highest, status flags
+        try std.testing.expectEqual(@intFromEnum(Op.putfh), try r.word());
+        _ = try r.bytes();
+        try w.word(@intFromEnum(Op.putfh));
+        try w.word(0);
+        try std.testing.expectEqual(@intFromEnum(Op.lookup), try r.word());
+        const name = try r.bytes();
+        try w.word(@intFromEnum(Op.lookup));
+        const file = for (s.files) |f| {
+            if (std.mem.eql(u8, f[0], name)) break f[1];
+        } else {
+            try w.word(2); // NOENT
+            return w.list.toOwnedSlice(gpa);
+        };
+        try w.word(0);
+        var op = try r.word();
+        if (op == @intFromEnum(Op.getattr)) {
+            s.getattrs += 1;
+            for (0..try r.word()) |_| _ = try r.word();
+            try w.word(op);
+            try w.word(0);
+            try w.word(1);
+            try w.word(1 << Attr.size);
+            var size: [8]u8 = undefined;
+            std.mem.writeInt(u64, &size, file.len, .big);
+            try w.bytes(&size);
+            op = try r.word();
+        }
+        try std.testing.expectEqual(@intFromEnum(Op.read), op);
+        _ = try r.fixed(16); // stateid
+        const offset = try r.hyper();
+        const asked = try r.word();
+        s.reads += 1;
+        s.largest_ask = @max(s.largest_ask, asked);
+        const from: usize = @intCast(@min(offset, file.len));
+        const n = @min(asked, s.cap, file.len - from);
+        const eof = if (s.lazy_eof) n == 0 else from + n >= file.len;
+        try w.word(op);
+        try w.word(0);
+        try w.word(@intFromBool(eof));
+        try w.bytes(file[from..][0..n]);
+        return w.list.toOwnedSlice(gpa);
+    }
+};
+
+/// readMany against a FakeServer, a round at a time as runBatch sends them, each round's replies taken last first. With
+/// `lost_after`, the batch stops after that many rounds and is run again from the start, as after a lost session.
+/// Returns the rounds of the last run.
+fn readFake(s: *FakeServer, names: []const []const u8, sizes: []const ?u64, chunk: u32, grant: u32, out: []ReadResult, lost_after: ?usize) !usize {
+    const gpa = std.testing.allocator;
+    const c = try gpa.create(Client);
+    defer gpa.destroy(c);
+    c.* = .{ .io = undefined, .gpa = gpa, .opts = .{ .chunk = chunk }, .addr = undefined, .host = &.{}, .xid = 0, .max_response = grant };
+    const known = try gpa.dupe(?u64, sizes);
+    defer gpa.free(known);
+    const files = try gpa.alloc(Client.FileRead, names.len);
+    defer gpa.free(files);
+    @memset(files, .{});
+    defer for (files) |*f| f.deinit(gpa);
+    const errs = try gpa.alloc(?anyerror, names.len);
+    defer gpa.free(errs);
+    var job: Client.ReadJob = .{ .c = c, .gpa = gpa, .dir = .{}, .names = names, .known = known, .files = files, .errs = errs };
+    defer job.pieces.deinit(gpa);
+    var rounds: usize = 0;
+    var runs: usize = if (lost_after != null) 2 else 1;
+    while (runs > 0) : (runs -= 1) {
+        try job.reset();
+        rounds = 0;
+        var next: usize = 0;
+        while (next < job.count()) : (rounds += 1) {
+            if (runs == 2 and rounds == lost_after.?) break;
+            const end = job.count();
+            var replies: std.ArrayList([]u8) = .empty;
+            defer {
+                for (replies.items) |b| gpa.free(b);
+                replies.deinit(gpa);
+            }
+            for (next..end) |i| {
+                var req: Client.Request = .{ .w = .{ .gpa = gpa }, .xid = 0, .slot = null, .count_at = 0 };
+                defer req.deinit();
+                try job.build(i, &req);
+                try replies.ensureUnusedCapacity(gpa, 1);
+                replies.appendAssumeCapacity(try s.answer(gpa, req.w.list.items));
+            }
+            var k = end;
+            while (k > next) {
+                k -= 1;
+                const buf = replies.items[k - next];
+                var rep: Client.Reply = .{ .buf = buf, .r = .{ .data = buf }, .xid = 0, .status = 0, .count = 0 };
+                job.take(k, &rep) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => job.failed(k, err),
+                };
+            }
+            next = end;
+        }
+    }
+    try job.results(out);
+    return rounds;
+}
+
+fn expectResult(r: ReadResult, want: []const u8) !void {
+    defer if (r.bytes) |b| std.testing.allocator.free(b);
+    if (r.err) |e| return e;
+    try std.testing.expectEqualStrings(want, r.bytes.?);
+}
+
+const photo = "0123456789abcdefghijklmnopqrstuvwxyz"; // 36 bytes, nine READs of 4
+
+test "readMany with right sizes sends every READ in one round and takes the replies in any order" {
+    var s: FakeServer = .{ .files = &.{ .{ "a", photo }, .{ "empty", "" }, .{ "b", photo[0..10] } } };
+    var out: [3]ReadResult = undefined;
+    const rounds = try readFake(&s, &.{ "a", "empty", "b" }, &.{ 36, 0, 10 }, 4, 1 << 20, &out, null);
+    try expectResult(out[0], photo);
+    try expectResult(out[1], "");
+    try expectResult(out[2], photo[0..10]);
+    try std.testing.expectEqual(@as(usize, 1), rounds);
+    try std.testing.expectEqual(@as(usize, 9 + 1 + 3), s.reads);
+    try std.testing.expectEqual(@as(usize, 0), s.getattrs);
+}
+
+test "readMany with stale sizes reads a shrunk file to its end and a grown one until eof" {
+    var s: FakeServer = .{ .files = &.{ .{ "shrank", photo[0..6] }, .{ "grew", photo }, .{ "was-empty", photo[0..5] } } };
+    var out: [3]ReadResult = undefined;
+    _ = try readFake(&s, &.{ "shrank", "grew", "was-empty" }, &.{ 36, 10, 0 }, 4, 1 << 20, &out, null);
+    try expectResult(out[0], photo[0..6]);
+    try expectResult(out[1], photo);
+    try expectResult(out[2], photo[0..5]);
+}
+
+test "readMany with unknown sizes asks GETATTR once per file, then reads the rest together" {
+    var s: FakeServer = .{ .files = &.{ .{ "a", photo }, .{ "empty", "" }, .{ "small", "abc" } } };
+    var out: [3]ReadResult = undefined;
+    const rounds = try readFake(&s, &.{ "a", "empty", "small" }, &.{ null, null, null }, 4, 1 << 20, &out, null);
+    try expectResult(out[0], photo);
+    try expectResult(out[1], "");
+    try expectResult(out[2], "abc");
+    try std.testing.expectEqual(@as(usize, 2), rounds);
+    try std.testing.expectEqual(@as(usize, 3), s.getattrs);
+    try std.testing.expectEqual(@as(usize, 9 + 1 + 1), s.reads);
+}
+
+test "readMany against a server that caps every READ asks again from where each stopped" {
+    for ([_]?u64{ 36, null, 3 }) |hint| {
+        var s: FakeServer = .{ .files = &.{.{ "a", photo }}, .cap = 3 };
+        var out: [1]ReadResult = undefined;
+        _ = try readFake(&s, &.{"a"}, &.{hint}, 8, 1 << 20, &out, null);
+        try expectResult(out[0], photo);
+    }
+}
+
+test "readMany asks no READ for more than the granted reply carries, and plans its pieces by that" {
+    const big: [20000]u8 = @splat('x');
+    var s: FakeServer = .{ .files = &.{.{ "big", &big }} };
+    var out: [1]ReadResult = undefined;
+    const rounds = try readFake(&s, &.{"big"}, &.{20000}, 1 << 20, 3 * 4096, &out, null);
+    try expectResult(out[0], &big);
+    try std.testing.expectEqual(@as(u32, 8192), s.largest_ask);
+    try std.testing.expectEqual(@as(usize, 3), s.reads);
+    try std.testing.expectEqual(@as(usize, 1), rounds);
+}
+
+test "readMany against a server that says eof only past the end" {
+    var s: FakeServer = .{ .files = &.{ .{ "a", photo }, .{ "b", photo[0..10] } }, .lazy_eof = true };
+    var out: [2]ReadResult = undefined;
+    _ = try readFake(&s, &.{ "a", "b" }, &.{ 36, null }, 4, 1 << 20, &out, null);
+    try expectResult(out[0], photo);
+    try expectResult(out[1], photo[0..10]);
+}
+
+test "readMany run again after a lost session starts each file over" {
+    var s: FakeServer = .{ .files = &.{ .{ "grew", photo }, .{ "a", photo[0..12] } }, .cap = 3 };
+    var out: [2]ReadResult = undefined;
+    _ = try readFake(&s, &.{ "grew", "a" }, &.{ 4, 12 }, 4, 1 << 20, &out, 2);
+    try expectResult(out[0], photo);
+    try expectResult(out[1], photo[0..12]);
+}
+
+test "readMany fails a missing file alone, and a file whose READs make no progress" {
+    var s: FakeServer = .{ .files = &.{.{ "a", photo }} };
+    var out: [2]ReadResult = undefined;
+    _ = try readFake(&s, &.{ "a", "gone" }, &.{ 36, 5 }, 4, 1 << 20, &out, null);
+    try expectResult(out[0], photo);
+    try std.testing.expectEqual(@as(?anyerror, error.NotFound), out[1].err);
+    try std.testing.expectEqual(@as(?[]u8, null), out[1].bytes);
+    var stuck: FakeServer = .{ .files = &.{.{ "a", photo }}, .cap = 0 };
+    var out2: [1]ReadResult = undefined;
+    _ = try readFake(&stuck, &.{"a"}, &.{36}, 4, 1 << 20, &out2, null);
+    try std.testing.expectEqual(@as(?anyerror, error.IncompleteRead), out2[0].err);
 }

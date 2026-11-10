@@ -1,13 +1,13 @@
 /* tender: an NFSv4.1/4.2 client for programs that only read. C ABI of libtender.
  *
  * Every function that can fail returns 0 on success or a negative code:
- *   -1 NFS error, the status is in tender_last_status()
+ *   -1 NFS error, the status is in tender_last_status(); also a reply that could not be decoded, which sets no status
  *   -2 not found (NFS4ERR_NOENT)
  *   -3 connection lost (the next call makes a new session)
  *   -4 out of memory, or a bad argument
  *   -5 the session was lost and could not be made again
  *   -6 no reply within timeout_ms; the connection is given up and the next call makes a new session
- * A client is used from one thread at a time per call; calls serialize on its mutex.
+ * A client may be called from several threads; its calls take turns on its mutex.
  */
 #ifndef TENDER_H
 #define TENDER_H
@@ -37,11 +37,12 @@ typedef struct {
 } tender_entry;
 
 /* owner may be NULL ("tender"); it is the EXCHANGE_ID owner and the tag on every compound.
- * timeout_ms 0 waits forever. keep_alive != 0 starts a thread that renews the lease.
+ * timeout_ms 0 waits forever; it bounds every reply, not the TCP connect itself. keep_alive != 0 starts a thread that renews the lease.
  * auth_sys != 0 sends AUTH_SYS with this process's uid and gid; 0 sends AUTH_NONE. */
 tender_client *tender_connect(const char *host, uint16_t port, const char *owner, uint32_t timeout_ms, int keep_alive, int auth_sys);
 /* Why the last tender_connect in this process returned NULL: an error name such as "ConnectionRefused",
- * "ConnectionLost" (no answer within timeout_ms) or "UnknownHostName"; "" when none has failed. */
+ * "Timeout" (no answer within timeout_ms), "ConnectionLost" (closed during the handshake) or "UnknownHostName";
+ * "" when none has failed. One value per process, so concurrent failed connects overwrite each other. */
 const char *tender_connect_error(void);
 void tender_close(tender_client *c);
 
@@ -52,7 +53,8 @@ int tender_stat(tender_client *c, const tender_fh *fh, tender_entry *out); /* na
 int tender_listdir(tender_client *c, const tender_fh *dir, tender_entry **out, uint32_t *count);
 /* Lists several directories with every READDIR in flight at once. out[i]/counts[i] get dirs[i]'s entries;
  * a directory the server refused gets NULL, 0 and its code in codes[i]. Returns 0, or the first non-zero code.
- * Free each out[i] with tender_free_entries. */
+ * When the batch itself fails (timeout, connection, session lost twice), it returns that code and every codes[i]
+ * stays 0 with out[i] NULL: check the return value before the codes. Free each out[i] with tender_free_entries. */
 int tender_listmany(tender_client *c, const tender_fh *dirs, uint32_t n, tender_entry **out, uint32_t *counts, int *codes);
 void tender_free_entries(tender_entry *entries, uint32_t count);
 /* Accessors for FFI users that would rather not lay out tender_entry themselves. */

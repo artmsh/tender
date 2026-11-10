@@ -3,7 +3,7 @@
 //! that can call C. Every function that fails returns a negative code and
 //! leaves the NFS status, when there is one, in tender_last_status.
 //!
-//! Return codes: 0 ok, -1 NFS error (see tender_last_status), -2 not found,
+//! Return codes: 0 ok, -1 NFS error (see tender_last_status) or a reply that could not be decoded, -2 not found,
 //! -3 connection lost, -4 out of memory or bad argument, -5 session lost
 //! twice over, -6 no reply within timeout_ms (the next call makes a new session).
 const std = @import("std");
@@ -78,7 +78,8 @@ export fn tender_connect(host: [*:0]const u8, port: u16, owner: ?[*:0]const u8, 
 var connect_error: [:0]const u8 = "";
 
 /// Why the last tender_connect in this process returned NULL: a Zig error name such as ConnectionRefused,
-/// ConnectionLost (no answer within timeout_ms) or UnknownHostName. "" when none has failed.
+/// Timeout (no answer within timeout_ms), ConnectionLost (closed during the handshake) or UnknownHostName.
+/// "" when none has failed.
 export fn tender_connect_error() [*:0]const u8 {
     return connect_error.ptr;
 }
@@ -133,7 +134,8 @@ export fn tender_listdir(c: *Client, dir: *const CFh, out: *?[*]CEntry, count: *
 
 /// Lists several directories with every READDIR in flight at once. For each dirs[i], out[i] gets its entries
 /// and counts[i] their number; a directory the server refused gets NULL, 0 and its code in codes[i] (0 = ok).
-/// Returns 0 when every directory was listed, else the first non-zero code. Free each out[i] with tender_free_entries.
+/// Returns 0 when every directory was listed, else the first non-zero code. When the batch itself fails, that code is
+/// returned and every codes[i] stays 0 with out[i] NULL. Free each out[i] with tender_free_entries.
 export fn tender_listmany(c: *Client, dirs: [*]const CFh, n: u32, out: [*]?[*]CEntry, counts: [*]u32, codes: [*]c_int) c_int {
     for (0..n) |i| {
         out[i] = null;

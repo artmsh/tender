@@ -16,8 +16,11 @@ reclaim after a restart. It never writes.
 
 What it does not do: OPEN, locks, delegations, the back channel, pNFS, writes,
 or anything an NFSv4.2 server adds for writers. It sends `minorversion 2` by
-default because nothing it sends differs from 4.1; set `.minor = 1` for a
-server that only speaks 4.1.
+default because nothing it sends differs from 4.1; set `.minor = 1` from Zig
+for a server that only speaks 4.1 (the C ABI always sends 2).
+
+Why each behaviour is the way it is, and what is known not to work yet, is in
+[docs/features.md](docs/features.md).
 
 ## From Zig
 
@@ -61,22 +64,31 @@ try c.listMany(gpa, &dir_handles, &lists);
 `auth` (`.none` or `.sys`; `Auth.current()` fills uid, gid and host name),
 `minor`, `slots` (64), `chunk` (1 MiB per READ; the reply size asked for is
 `chunk + 4096`), `timeout_ms` (10 s, 0 = forever; a reply that does not come
-fails the call and the connection, like a soft mount), `reclaim_complete`
+fails the call and the connection, like a soft mount; it does not bound the TCP
+connect itself), `reclaim_complete`
 (off; a client that never OPENs does not owe one, and barge writes a client
 record to disk when it gets one), `log`.
 
 Errors: `NotFound`, `AccessDenied`, `NotDirectory`, `StaleHandle` for the
 statuses a reader meets; `NfsError` for the rest, with the number in
-`client.last_status` and its name from `statusName`. A lost session is made
+`client.last_status` and its name from `statusName`; `ShortReply`,
+`UnexpectedOp`, `UnknownAttribute`, `RpcRejected` and `Fragmented` for a reply
+tender could not read, which sets no status; `BadHandle` for a handle longer
+than 128 bytes. A lost session is made
 again once and the call rerun; if that fails too the error is `SessionLost`.
-Calls on one client take turns on its mutex; a batch call keeps every slot busy on its own, so there is nothing to gain by calling from several threads, and a caller that queued while another call's timeout ran out gets that timeout at once rather than waiting its own. `ConnectionLost` is a dropped socket, retried once on a new session; `Timeout`
+Calls on one client take turns on its mutex. A batch call keeps every slot
+busy on its own, so a walk or a `readMany` gains nothing from a second client;
+independent calls that arrive together run one after another, which is what
+several connections are for (below). A caller that queued while another call's
+timeout ran out gets that timeout at once rather than waiting its own. `ConnectionLost` is a dropped socket, retried once on a new session; `Timeout`
 is a reply that did not come in `timeout_ms`, which is not retried, because
 the server is there and not answering and a second wait would only double the
 first. After either, the next call makes a new session by itself.
 
 `examples/glance-adapter.zig` is glance Part 6 on tender: the sixty lines that
-replaced its five hundred, built and run against barge. cine can start from
-the same shape.
+replaced its five hundred, built and run inside glance against barge. It is a
+fragment of glance's `main.zig` (it uses glance's `std`, `Io` and `FileBytes`),
+so this repository does not build it. cine can start from the same shape.
 
 A process that wants several connections, so that calls do not queue on one
 client's mutex, gives each `connect` its own `owner`: the owner is the
@@ -100,8 +112,10 @@ tender_read(c, &root, tender_entry_name(entries, 0), tender_entry_size(entries, 
 tender_free(bytes, len); tender_free_entries(entries, n); tender_close(c);
 ```
 
-`bb/tender.clj` is the Babashka namespace over that, with the shape vitrine's
-own `vitrine.nfs` had, so vitrine can swap one for the other:
+`bb/tender.clj` is the Babashka namespace over that, in the shape of vitrine's
+own `vitrine.nfs`. vitrine Part 3 keeps its own binding of the same functions,
+with a pool of connections and an `IOException` for an unreachable server, so
+the two are alike but not interchangeable:
 
 ```clojure
 (require '[tender :as nfs])
@@ -147,10 +161,11 @@ or in `BARGE` and `FIXTURE`.
 ## Numbers
 
 On the fixture served by barge on the same Mac: a walk of 401 directories and
-20,003 files is 402 READDIR compounds in about 1.5 s, 64 in flight, one 1 MiB
-reply per directory. On a NAS over Wi-Fi the same walk through a kernel mount
-is 918 compounds, one after the other, and takes five times as long; the
-measurements are in vitrine Part 3.
+20,003 files is 402 READDIR compounds in about 80 ms over loopback, 64 in
+flight, one reply of up to 1 MiB per directory. On the NAS over Wi-Fi, cold,
+the same walk takes 1.8 s, where the kernel mount (`vers=4.1`) sends 918
+compounds one after the other and takes 11.0 s; the measurements are in
+vitrine Part 3.
 
 ## Servers
 

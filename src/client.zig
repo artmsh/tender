@@ -810,7 +810,7 @@ pub const Client = struct {
         }
     };
 
-    /// Lists several directories with every READDIR in flight at once, as many as there are slots. out[i] gets dirs[i]'s entries; a directory the server refused gets an empty list and its error is returned after the rest.
+    /// Lists several directories with every READDIR in flight at once, as many as there are slots. out[i] gets dirs[i]'s entries; a directory the server refused gets an empty list and its error is returned after the rest, and the caller still owns and frees every out[i]. When the batch itself fails (timeout, connection, session lost twice), out is not written at all.
     pub fn listMany(c: *Client, gpa: std.mem.Allocator, dirs: []const Fh, out: [][]Entry) !void {
         const errs = try gpa.alloc(?anyerror, dirs.len);
         defer gpa.free(errs);
@@ -818,7 +818,7 @@ pub const Client = struct {
         for (errs) |e| if (e) |x| return x;
     }
 
-    /// listMany with the error of each directory in errs[i] (null when it was listed). Fails only when the batch itself could not run.
+    /// listMany with the error of each directory in errs[i] (null when it was listed). Fails only when the batch itself could not run, and then out is not written and every errs[i] is null.
     pub fn listManyWithErrors(c: *Client, gpa: std.mem.Allocator, dirs: []const Fh, out: [][]Entry, errs: []?anyerror) !void {
         std.debug.assert(dirs.len == out.len and dirs.len == errs.len);
         try c.enter();

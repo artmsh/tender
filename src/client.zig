@@ -143,7 +143,9 @@ pub const Options = struct {
     slots: u32 = 64,
     /// Bytes per READ, and the reply size asked for: chunk plus 4 KiB of headers.
     chunk: u32 = 1 << 20,
-    /// A reply that does not come within this many milliseconds fails the call and the connection; 0 waits forever.
+    /// A TCP connect or a reply that does not come within this many milliseconds fails with Timeout and gives up the
+    /// connection; 0 waits forever for a reply, and as long as the OS allows for a connect. The connect is bounded by
+    /// running it as a concurrent task of the Io, so with an Io that cannot run one it too waits as long as the OS allows.
     timeout_ms: u32 = 10_000,
     /// Send RECLAIM_COMPLETE after CREATE_SESSION. A client that never OPENs or LOCKs does not owe one (§18.51), and some servers write a record to disk when they get it.
     /// Every Client has an identity of its own, so a server that keeps such a record per client (barge#6) keeps one for every
@@ -250,9 +252,10 @@ pub const Client = struct {
     identity_len: u16 = 0,
     /// Whether `stream` holds an open socket, so a connection is never closed twice.
     stream_open: bool = false,
-    /// How many times this connection has died, and whether the last death was a reply that never came. A caller that
-    /// queued on the mutex while a timeout was running out fails at once instead of waiting its own timeout: six
-    /// requests against a server that stopped answering all fail together after one wait, not one after another.
+    /// How many times this connection has died, and whether the last death was a timeout: a reply, or a connect, that
+    /// never came. A caller that queued on the mutex while a timeout was running out fails at once instead of waiting
+    /// its own timeout: six requests against a server that stopped answering all fail together after one wait, not one
+    /// after another.
     deaths: std.atomic.Value(u32) = .init(0), // u32: 32-bit ARM has no 64-bit atomics; only inequality matters, so wrapping is fine
     died_of_timeout: bool = false,
     stream: Io.net.Stream = undefined,
@@ -318,7 +321,7 @@ pub const Client = struct {
     fn open(c: *Client) !void {
         const io = c.io;
         const gpa = c.gpa;
-        c.stream = try c.addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+        c.stream = try c.dial();
         c.stream_open = true;
         errdefer {
             c.stream.close(io);
@@ -407,6 +410,42 @@ pub const Client = struct {
         const a = try readAttrs(&rep4.r);
         if (a.lease_time > 0) c.lease = a.lease_time;
         c.log("session with {s}:{d} as {s}, {d} slots, {d}-byte replies, {d} s lease", .{ c.host, c.addr.getPort(), c.identity(), c.slots, c.max_response, c.lease });
+    }
+
+    /// The TCP connect, given up after timeout_ms with error.Timeout. A host that drops packets would otherwise hold
+    /// the caller for the OS's own connect timeout, 75 s on macOS, and the socket's receive timeout is no help because
+    /// it is set after the connect. Zig 0.17's threaded Io panics on a connect with a timeout option, so the connect
+    /// runs as a task of its own while this thread waits for it until the deadline, then cancels it: the Io interrupts
+    /// the connect with a signal and closes the socket. A connect that ran out of time counts as a death by timeout,
+    /// so that callers queued on the mutex behind a reopen fail at once instead of each waiting out its own connect.
+    /// With 0, or an Io that cannot run a task concurrently, the connect waits as long as the OS allows.
+    fn dial(c: *Client) !Io.net.Stream {
+        const io = c.io;
+        if (c.opts.timeout_ms == 0) return connectTcp(c.addr, io, null);
+        const limit: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(c.opts.timeout_ms), .clock = .awake } };
+        // A deadline rather than a duration: Event.waitTimeout passes its argument to every futex wait, so a
+        // duration would start over after a spurious wakeup.
+        const deadline = limit.toDeadline(io);
+        var done: Io.Event = .unset;
+        var attempt = io.concurrent(connectTcp, .{ c.addr, io, &done }) catch return connectTcp(c.addr, io, null);
+        done.waitTimeout(io, deadline) catch |e| {
+            // The connect may have finished between the deadline and the cancel; that socket is closed unused, so
+            // that a connect reported as timed out never leaves one open.
+            if (attempt.cancel(io)) |late| late.close(io) else |_| {}
+            if (e == error.Timeout) {
+                c.log("no connection to {s}:{d} in {d} ms", .{ c.host, c.addr.getPort(), c.opts.timeout_ms });
+                c.died_of_timeout = true;
+                _ = c.deaths.fetchAdd(1, .release);
+            }
+            return e;
+        };
+        return attempt.await(io);
+    }
+
+    /// One TCP connect, which sets `done` when it has finished, however it finished.
+    fn connectTcp(addr: Io.net.IpAddress, io: Io, done: ?*Io.Event) Io.net.IpAddress.ConnectError!Io.net.Stream {
+        defer if (done) |d| d.set(io);
+        return addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
     }
 
     fn setTimeout(c: *Client, ms: u32) void {
@@ -1315,4 +1354,72 @@ test "identities drawn one after another differ, with a random source and withou
 test "status names" {
     try std.testing.expectEqualStrings("noent", statusName(2));
     try std.testing.expectEqualStrings("no_grace", statusName(10033));
+}
+
+/// A client with no connection yet, for the tests of the connect. 192.0.2.1 is TEST-NET-1 (RFC 5737), which no host
+/// has, so a SYN to it is dropped on the way, as it is for a NAS that has gone; a machine with no route at all fails
+/// the connect at once instead, so these tests check how long a connect takes, not how it fails.
+fn testClient(timeout_ms: u32) !*Client {
+    const c = try std.testing.allocator.create(Client);
+    c.* = .{
+        .io = std.testing.io,
+        .gpa = std.testing.allocator,
+        .opts = .{ .timeout_ms = timeout_ms },
+        .addr = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 2049 } },
+        .host = @constCast("192.0.2.1"),
+        .xid = 1,
+    };
+    return c;
+}
+
+fn msSince(t0: Io.Clock.Timestamp) i64 {
+    return t0.durationTo(Io.Clock.Timestamp.now(std.testing.io, .awake)).raw.toMilliseconds();
+}
+
+test "a connect to a host that drops packets gives up at timeout_ms" {
+    const c = try testClient(300);
+    defer std.testing.allocator.destroy(c);
+    const t0 = Io.Clock.Timestamp.now(std.testing.io, .awake);
+    const result = c.dial();
+    const waited = msSince(t0);
+    if (result) |s| {
+        s.close(std.testing.io);
+    } else |err| if (err == error.Timeout) {
+        try std.testing.expect(waited >= 290);
+        try std.testing.expect(c.died_of_timeout);
+        try std.testing.expectEqual(@as(u32, 1), c.deaths.load(.acquire));
+    }
+    try std.testing.expect(waited < 1000); // the OS alone would wait 75 s on macOS
+}
+
+test "callers queued behind a reconnect that ran out of time fail with it at once" {
+    const c = try testClient(300);
+    defer std.testing.allocator.destroy(c);
+    c.dead = true; // the connection died, so the next call reconnects
+    const n = 4;
+    var errs: [n]?anyerror = @splat(null);
+    var threads: [n]std.Thread = undefined;
+    const Caller = struct {
+        fn call(cl: *Client, out: *?anyerror) void {
+            _ = cl.root() catch |err| {
+                out.* = err;
+            };
+        }
+    };
+    // Every caller queues on the mutex before the first of them reconnects.
+    c.mutex.lockUncancelable(std.testing.io);
+    for (&threads, &errs) |*t, *e| t.* = try std.Thread.spawn(.{}, Caller.call, .{ c, e });
+    try Io.sleep(std.testing.io, .fromMilliseconds(50), .awake);
+    const t0 = Io.Clock.Timestamp.now(std.testing.io, .awake);
+    c.mutex.unlock(std.testing.io);
+    for (threads) |t| t.join();
+    const waited = msSince(t0);
+    var timeouts: usize = 0;
+    for (errs) |e| {
+        try std.testing.expect(e != null);
+        if (e.? == error.Timeout) timeouts += 1;
+    }
+    // One reconnect's wait for all four, not four in turn (1200 ms).
+    try std.testing.expect(timeouts == 0 or timeouts == n);
+    try std.testing.expect(waited < 700);
 }

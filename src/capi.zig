@@ -5,7 +5,7 @@
 //!
 //! Return codes: 0 ok, -1 NFS error (see tender_last_status) or a reply that could not be decoded, -2 not found,
 //! -3 connection lost, -4 out of memory or bad argument, -5 session lost
-//! twice over, -6 no reply within timeout_ms (the next call makes a new session).
+//! twice over, -6 no connection or no reply within timeout_ms (the next call makes a new session).
 const std = @import("std");
 const tender = @import("root.zig");
 const Client = tender.Client;
@@ -60,7 +60,10 @@ fn code(err: anyerror) c_int {
 
 var hostname_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
 
-/// owner may be NULL ("tender"); it is the compound tag, and the identity is the owner plus a suffix of this connection's own, so connections may share it. timeout_ms 0 waits forever. keep_alive != 0 starts the lease thread. auth_sys != 0 sends AUTH_SYS with this process's uid and gid.
+/// owner may be NULL ("tender"); it is the compound tag, and the identity is the owner plus a suffix drawn once per
+/// client and kept across its reconnects, so clients may share an owner. timeout_ms bounds the TCP connect and every
+/// reply; 0 waits forever, and a connect as long as the OS allows. keep_alive != 0 starts the lease thread. auth_sys != 0
+/// sends AUTH_SYS with this process's uid and gid.
 export fn tender_connect(host: [*:0]const u8, port: u16, owner: ?[*:0]const u8, timeout_ms: u32, keep_alive: c_int, auth_sys: c_int) ?*Client {
     const opts: tender.Options = .{
         .owner = if (owner) |o| std.mem.span(o) else "tender",
@@ -78,7 +81,8 @@ export fn tender_connect(host: [*:0]const u8, port: u16, owner: ?[*:0]const u8, 
 var connect_error: [:0]const u8 = "";
 
 /// Why the last tender_connect in this process returned NULL: a Zig error name such as ConnectionRefused,
-/// Timeout (no answer within timeout_ms), ConnectionLost (closed during the handshake) or UnknownHostName.
+/// Timeout (no connection or no answer within timeout_ms), ConnectionLost (closed during the handshake) or ParseFailed
+/// (a host that is not a numeric IPv4 or IPv6 address: there is no name lookup).
 /// "" when none has failed.
 export fn tender_connect_error() [*:0]const u8 {
     return connect_error.ptr;

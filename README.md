@@ -246,3 +246,7 @@ RFC 8881 (NFSv4.1): sessions and slots §2.10.6, COMPOUND §16.2, READDIR
 CREATE_SESSION §18.36, SEQUENCE §18.46. RFC 7862 (NFSv4.2) §1.2 on why a
 4.2 client may use nothing 4.2 added. RFC 5531 (ONC RPC) §11 record marking
 and Appendix A for AUTH_SYS. RFC 4506 (XDR) §4.10 padding.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE).

@@ -6,8 +6,8 @@
     .dependencies = .{
         // The NFSv4 numbers tender shares with barge, generated from the RFCs' XDR.
         .keel = .{
-            .url = "git+https://github.com/artmsh/keel.git#bbe3e13bc0a6c51b3253a7771353c560217414de",
-            .hash = "keel-0.1.0-HgDh9bF2AACQNEOFPvp8daxTNz5WuEJsMgNy-wGU-p5S",
+            .url = "git+https://github.com/artmsh/keel.git#20f119fe89544766fe89d1a0dbf62bdd6c9b950e",
+            .hash = "keel-0.1.0-HgDh9dN2AAC0tpu3jjJMnrTfRCX_eLqJt49MaVaAK8rO",
         },
     },
     .paths = .{
